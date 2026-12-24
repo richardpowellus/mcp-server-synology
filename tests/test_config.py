@@ -1436,11 +1436,20 @@ class TestRuntimePaths:
 
     def test_relative_defaults_resolve_against_the_checkout(self, monkeypatch, tmp_path):
         config_module, config = self._config(monkeypatch, tmp_path)
-        root = config_module.PROJECT_ROOT
-        assert (root / "src" / "config.py").is_file()
+        root = Path(config_module.__file__).resolve().parent.parent
+        assert (root / "pyproject.toml").is_file()
         assert config.audit_log_path == str(root / "logs" / "audit.jsonl")
         assert config.confirm_secret_file == str(root / "logs" / ".confirm-secret")
-        assert str(tmp_path) not in config.audit_log_path
+
+    def test_an_installed_copy_keeps_using_the_current_directory(self, monkeypatch, tmp_path):
+        config_module, _ = self._config(monkeypatch, tmp_path)
+        installed = tmp_path / "lib" / "site-packages" / "config.py"
+        assert config_module._checkout_root(installed) is None
+        assert config_module._runtime_path("logs/audit.jsonl", None) == str(Path("logs/audit.jsonl"))
+
+    def test_home_is_expanded(self, monkeypatch, tmp_path):
+        config_module, _ = self._config(monkeypatch, tmp_path)
+        assert config_module._runtime_path("~/a.jsonl", tmp_path) == str(Path.home() / "a.jsonl")
 
     def test_absolute_paths_are_kept(self, monkeypatch, tmp_path):
         audit = str(tmp_path / "a" / "audit.jsonl")

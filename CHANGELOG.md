@@ -31,6 +31,9 @@
   `/docker/scripts` (`force_parent` creates missing parents), and the write-path guard checks that same
   path. Slashes at either end of `name` are ignored; backslashes, empty (`a//b`), `.` or `..`
   segments and whitespace around a parent segment are refused, as are undeclared arguments.
+- **Audit log and confirmation secret no longer follow the working directory** — run from a source
+  checkout, relative paths (the defaults included) now resolve against the checkout, not whatever
+  directory the MCP host started the server in. `~` is expanded. Installed copies are unchanged.
 - File Station request errors no longer contain the DSM session id.
 - A tool call cancelled by the client now leaves a `cancelled` audit record.
 - **Audit log no longer breaks every tool call on Windows with Python 3.11/3.12** — `os.fchmod`
