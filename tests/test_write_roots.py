@@ -107,26 +107,15 @@ class TestRootsAllowList:
 
 
 class TestComposedTargets:
-    def test_create_directory_nests_a_slashed_name(self):
-        # FileStation.create_directory creates "new/movies" as a nested folder,
-        # so the admitted target is the nested path, not "newmovies".
+    def test_create_directory_keeps_a_nested_name_nested(self):
         assert create_directory_target("/volume1/media", "new/movies") == (
             "/volume1/media/new/movies"
         )
 
-    def test_create_directory_refuses_dot_names(self):
+    @pytest.mark.parametrize("name", ["..", "../backup", "new/../..", "a//b", "a\\b", "/", ""])
+    def test_create_directory_refuses_bad_segments(self, name):
         with pytest.raises(ValueError):
-            create_directory_target("/volume1/media", "..")
-
-    def test_create_directory_refuses_a_dotdot_segment(self):
-        # Without this, "x/../../other" would be admitted under one root and
-        # created outside it.
-        with pytest.raises(ValueError):
-            create_directory_target("/volume1/media", "x/../../backup")
-
-    def test_create_directory_refuses_backslashes(self):
-        with pytest.raises(ValueError):
-            create_directory_target("/volume1/media", "a\\b")
+            create_directory_target("/volume1/media", name)
 
     def test_copy_target_preserves_the_source_name(self):
         assert copy_target("/volume1/media/in", "/volume1/media/out/x.mkv") == (
@@ -231,6 +220,18 @@ class TestHandlers:
                 )
             )
         assert caught.value.payload["error"]["code"] == "path_outside_roots"
+
+    def test_nested_directory_name_is_checked_where_it_is_created(self, monkeypatch):
+        """The guard resolves the same path DSM is asked to create."""
+        srv = make_server(monkeypatch, ["/media/xy"])
+        with pytest.raises(ToolFailureError) as caught:
+            asyncio.run(
+                srv._handle_create_directory({"folder_path": "/media", "name": "xy2/z"})
+            )
+        assert caught.value.payload["error"]["code"] == "path_outside_roots"
+        assert admit_write(
+            "create_directory", {"folder_path": "/media", "name": "xy/z"}, ["/media/xy"]
+        ) == {"folder_path": "/media", "name": "xy/z"}
 
     def test_rename_passes_the_source_and_validates_the_destination(self, monkeypatch):
         seen = {}

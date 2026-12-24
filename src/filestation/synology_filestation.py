@@ -19,6 +19,7 @@ from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional
 
 import requests
 
+from paths import split_directory_name
 from utils.synology_api import SESSION_EXPIRED_CODES, scrub_secrets
 
 logger = logging.getLogger(__name__)
@@ -869,7 +870,7 @@ class SynologyFileStation:
 
         Args:
             folder_path: Parent directory path where the new folder should be created (must start with /)
-            name: Name of the new directory to create
+            name: Name of the new directory to create; "a/b" creates b inside folder_path/a
             force_parent: Whether to create parent directories if they don't exist (default: False)
 
         Returns:
@@ -885,20 +886,8 @@ class SynologyFileStation:
         if not name or name.strip() == "":
             raise Exception("Directory name cannot be empty")
 
-        # A name with "/" is a nested path under folder_path ("scripts/x"). It
-        # used to have its separators stripped, so "scripts/syno_hdd_db"
-        # created "scriptssyno_hdd_db" and reported success. DSM's CreateFolder
-        # takes one leaf name, so the leading segments move onto folder_path
-        # and force_parent decides whether missing ones are created.
-        if "\\" in name:
-            raise Exception(f"Invalid directory name {name!r}: use '/' to separate nested folders")
-        segments = name.strip().strip("/").split("/")
-        if any(seg.strip() in ("", ".", "..") for seg in segments):
-            raise Exception(f"Invalid directory name {name!r}: empty, '.' or '..' path segment")
-        segments = [seg.strip() for seg in segments]
-        clean_name = segments[-1]
-        if len(segments) > 1:
-            formatted_folder_path = formatted_folder_path.rstrip("/") + "/" + "/".join(segments[:-1])
+        # The leading segments of a nested name ("scripts/x") extend the parent.
+        formatted_folder_path, clean_name = split_directory_name(formatted_folder_path, name)
 
         # Use the exact working pattern from the user's request
         data = self._make_request(
