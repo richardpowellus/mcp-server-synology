@@ -1,11 +1,16 @@
 # src/mcp_server.py - MCP Server for Synology NAS operations
 
 import asyncio
+import hashlib
 import json
 import logging
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import Path
 from typing import Callable, Dict, Optional
+from uuid import uuid4
 
 import urllib3
 
@@ -19,16 +24,38 @@ from mcp.server.models import InitializationOptions
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams
 
 from appportal import SynologyReverseProxy
+from audit import AuditLog, AuditUnavailableError, redact
 from auth import SynologyAuth
 from config import config
+from confirm import ConfirmationError, ConfirmationTokens, load_secret
 from container import SynologyContainer
 from downloadstation import SynologyDownloadStation
 from filestation import SynologyFileStation
 from health import SynologyHealth
 from iscsi import SynologyISCSI
 from iscsi.synology_iscsi import _uuid_list
+from nfs import SynologyNFS
+from paths import (
+    PathOutsideRootsError,
+    admit_write,
+    ensure_within_roots,
+    validate_delete_path,
+)
 from taskscheduler import SynologyTaskScheduler
+from tool_policy import Risk, risk_for
+from tool_safety import fence_content
+from tools import ALL_TOOLS, DOMAINS, LOGIN_TOOL, LOGOUT_TOOL
+from tools._common import ToolSpec
+from trash import (
+    TrashPolicy,
+    TrashUnavailableError,
+    TrashVerificationError,
+    soft_delete,
+    trash_root_for,
+)
 from update import SynologySecurity, SynologyUpdate
+from upload_source import open_upload_source
+from usermanagement import SynologyUserManager
 
 # DSM's login codes, decoded. One table for both call sites (`_handle_login`
 # and `_login_nas`) so the two cannot drift apart, which they already had.
@@ -89,9 +116,29 @@ class ToolFailureError(Exception):
     def __init__(self, payload: dict):
         super().__init__(payload.get("error", {}).get("message", "tool failed"))
         self.payload = payload
-from nfs import SynologyNFS
-from tool_safety import annotations_for, fence_content
-from usermanagement import SynologyUserManager
+
+
+def tool_failure(code: str, message: str) -> ToolFailureError:
+    """Build the one error body every tool refusal and failure uses."""
+    return ToolFailureError(
+        {"success": False, "error": {"code": code, "message": message}}
+    )
+
+
+def _answer_approved(answer: object) -> bool:
+    """True only for an explicit `accept` carrying `approve: true`.
+
+    `inputResponses` values arrive as SDK models or plain mappings depending on
+    the transport; both are handled. Anything else — decline, cancel, a missing
+    field, a truthy string — is a refusal.
+    """
+    if answer is None:
+        return False
+    action = answer.get("action") if isinstance(answer, dict) else getattr(answer, "action", None)
+    if action != "accept":
+        return False
+    content = answer.get("content") if isinstance(answer, dict) else getattr(answer, "content", None)
+    return isinstance(content, dict) and content.get("approve") is True
 
 # Suppress InsecureRequestWarning when verify_ssl is disabled (internal NAS devices).
 # urllib3's warning filter is process-global, so this has to consider any NAS that
@@ -138,8 +185,58 @@ class SynologyMCPServer:
         self._session_locks: Dict[str, threading.RLock] = {}
         self._session_locks_guard = threading.Lock()
         self._tool_registry: Dict[str, tuple[types.Tool, Callable]] = {}
+        # One id per process, so lines from a restarted server are still
+        # attributable to a single run without relying on timestamps.
+        self.run_id = uuid4().hex[:12]
+        # Uploads can take hours; in asyncio's shared pool a few would leave no
+        # thread for any other tool.
+        self._upload_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="upload")
+        self._uploads: set[tuple[str, str]] = set()
+        self.audit = AuditLog(
+            config.audit_log_path,
+            enabled=config.audit_enabled,
+            max_bytes=config.audit_log_max_bytes,
+            keep=config.audit_log_keep,
+            run_id=self.run_id,
+        )
+        self.confirm = ConfirmationTokens(
+            load_secret(config.confirm_secret, Path(config.confirm_secret_file)),
+            ttl_seconds=config.confirm_ttl_seconds,
+        )
+        self.tool_profile = (
+            config.tool_profile if config.tool_profile in self._TOOL_PROFILES else "full"
+        )
+        if config.tool_profile not in self._TOOL_PROFILES:
+            logger.warning(
+                "Unknown MCP_TOOL_PROFILE %r; using 'full'. Valid: %s",
+                config.tool_profile, ", ".join(sorted(self._TOOL_PROFILES)),
+            )
+        self._withheld_tools = 0
+        self._withheld_by_domain = 0
         self.server = self._create_server()
         self._register_all_tools()
+        # Two filters withhold here and an operator needs to tell them apart:
+        # `MCP_TOOL_PROFILE=full` with a domain disabled would otherwise read
+        # as "full, N withheld", which contradicts what `full` means.
+        # The wording below is pinned in several places, so changing it is not
+        # local: .github/workflows/docker-ci.yml greps "<N> tools registered"
+        # from the container's log output to confirm the image CMD got this
+        # far -- note the line goes to stderr, since setup_logging's
+        # basicConfig names no stream, and the CI step only sees it because it
+        # merges streams with 2>&1; tests/test_tool_profile.py selects the
+        # record on the same substring and then asserts the
+        # "(N by profile, N by MCP_DISABLED_TOOL_DOMAINS)" half, which caplog
+        # raises to INFO itself and so survives a higher LOG_LEVEL; and README
+        # documents the split. Only the CI grep depends on the line being
+        # emitted at all.
+        logger.info(
+            "Tool profile %s: %d tools registered, %d withheld (%d by profile, %d by MCP_DISABLED_TOOL_DOMAINS)",
+            self.tool_profile,
+            len(self._tool_registry),
+            self._withheld_tools,
+            self._withheld_tools - self._withheld_by_domain,
+            self._withheld_by_domain,
+        )
 
     def _create_server(self) -> Server:
         """Create the MCP server with mcp 2.0 constructor-style handlers.
@@ -157,12 +254,18 @@ class SynologyMCPServer:
 
         async def on_call_tool(
             ctx: ServerRequestContext, params: CallToolRequestParams
-        ) -> CallToolResult:
+        ) -> CallToolResult | types.InputRequiredResult:
             try:
-                content = await self._dispatch_tool(params.name, params.arguments or {})
+                outcome = await self._dispatch_tool(
+                    params.name, params.arguments or {}, ctx, params
+                )
+                if isinstance(outcome, types.InputRequiredResult):
+                    # MCP 2026-07-28: the call is not finished; the client asks
+                    # the user and retries with inputResponses + requestState.
+                    return outcome
                 # Results carry NAS-sourced text (file names, file contents,
                 # logs, download names), so fence it as data for the model.
-                return CallToolResult(content=fence_content(content))
+                return CallToolResult(content=fence_content(outcome))
             except ToolFailureError as failure:
                 # A refused or failed operation, carrying its structured payload.
                 # Returning it as ordinary content would leave the protocol's
@@ -190,359 +293,127 @@ class SynologyMCPServer:
             on_call_tool=on_call_tool,
         )
 
-    def _register_tool(
-        self,
-        name: str,
-        description: str,
-        input_schema: dict,
-        handler: Callable,
-    ):
-        """Register a tool definition and its handler in the registry."""
-        tool = types.Tool(
-            name=name,
-            description=description,
-            inputSchema=input_schema,
-            annotations=annotations_for(name),
-        )
-        self._tool_registry[name] = (tool, handler)
+    _TOOL_PROFILES = frozenset({"full", "no_destructive", "read_only"})
+    # Session establishment changes no NAS data, and withholding it would make
+    # every read fail on deployments without auto-login: a client could never
+    # create the session it needs. Kept in every profile.
+    _SESSION_TOOLS = frozenset({LOGIN_TOOL.name, LOGOUT_TOOL.name})
+    # Annotations say these are destructive already; the set keeps the warning
+    # if a future edit softens the classification, since overwrite/password can
+    # still make one call destructive.
+    _CONFIRM_SUFFIX_TOOLS = frozenset(
+        {"create_file", "copy_file", "move_file", "synology_set_user"}
+    )
+    # Class defaults so an instance built via __new__ (tests) still registers;
+    # __init__ overrides these. Every counter _register_all_tools touches needs
+    # one, or a __new__-built server raises AttributeError instead of
+    # registering.
+    tool_profile = "full"
+    _withheld_tools = 0
+    _withheld_by_domain = 0
 
-    def _register_all_tools(self):
-        """Register all tool definitions and their handlers.
+    def _profile_allows(self, spec: ToolSpec) -> bool:
+        """Whether the active profile exposes this tool at all.
 
-        Each tool is a pair of (types.Tool, handler_fn). The registry
-        co-locates the definition and implementation so that adding a new
-        tool means adding one entry here — no separate if/elif chain needed.
+        Filtering happens at registration: a withheld tool is absent from
+        tools/list and cannot be called, stronger than a client-side deny list.
         """
-        # The five names below are deliberately terse and uppercase: they are
-        # local schema-shape constants, and each is repeated on nearly every one
-        # of the ~90 _register_tool lines that follow. Lowercasing them satisfies
-        # N806 at the cost of churning every registration in the file, so the rule
-        # is waived per-line instead -- a new lowercase local still gets flagged.
-        # Base target properties reused across many tools
-        T = {"type": "object", "properties": {}, "required": []}  # noqa: N806
-        TN = {  # noqa: N806
-            "type": "object",
-            "properties": {
-                "nas_name": {
-                    "type": "string",
-                    "description": "NAS identifier from secrets.json (e.g. \'nas1\', \'nas2\')",
-                },
-                "base_url": {
-                    "type": "string",
-                    "description": "Synology NAS base URL (alternative to nas_name)",
-                },
-            },
-            "required": [],
-        }
-        TN_P = lambda props: {  # noqa: E731, N806
-            "type": "object",
-            "properties": {
-                "nas_name": {
-                    "type": "string",
-                    "description": "NAS identifier from secrets.json (e.g. \'nas1\', \'nas2\')",
-                },
-                "base_url": {
-                    "type": "string",
-                    "description": "Synology NAS base URL (alternative to nas_name)",
-                },
-                **props,
-            },
-            "required": [],
-        }
-        TN_PR = lambda props, required: {  # noqa: E731, N806
-            "type": "object",
-            "properties": {
-                "nas_name": {
-                    "type": "string",
-                    "description": "NAS identifier from secrets.json (e.g. 'nas1', 'nas2')",
-                },
-                "base_url": {
-                    "type": "string",
-                    "description": "Synology NAS base URL (alternative to nas_name)",
-                },
-                **props,
-            },
-            "required": required,
-        }
+        if spec.name in self._SESSION_TOOLS:
+            return True
+        if self.tool_profile == "full":
+            return True
+        if spec.annotations.read_only_hint:
+            return True
+        return (
+            self.tool_profile == "no_destructive"
+            and spec.annotations.destructive_hint is False
+        )
 
-        # Status & NAS listing
-        self._register_tool("synology_status", "Check authentication status for Synology NAS instances", T, self._handle_status)
-        self._register_tool("synology_list_nas", "List all configured NAS units from secrets.json. Returns NAS names, URLs, and connection status.", T, self._handle_list_nas)
+    def _register_tool(self, spec: ToolSpec) -> None:
+        """Register one declarative tool, resolving its handler."""
+        if not self._profile_allows(spec):
+            self._withheld_tools += 1
+            return
+        description = spec.description
+        if (
+            risk_for(spec.annotations, spec.name) is Risk.DESTRUCTIVE
+            or spec.name in self._CONFIRM_SUFFIX_TOOLS
+        ):
+            description += (
+                "\n\nDestructive calls (including overwrite=true) require the client's "
+                "MCP 2026-07-28 confirmation form. Unsupported clients are refused."
+            )
+        handler = spec.handler
+        if isinstance(handler, str):
+            handler = getattr(self, handler)
+            if spec.handler_kwargs:
+                handler = partial(handler, **spec.handler_kwargs)
+        elif spec.handler_kwargs:
+            raise ValueError(
+                f"{spec.name}: handler_kwargs only apply to a method-name handler"
+            )
+        tool = types.Tool(
+            name=spec.name,
+            description=description,
+            # Field name, not the `inputSchema` wire alias: pydantic accepts
+            # both (populate_by_name), and only this one is visible to a type
+            # checker. The serialized output is identical either way.
+            input_schema=spec.schema,
+            # Hints, not enforcement: a client may ignore them. The server's own
+            # guards are risk_for() in _dispatch_tool and the audit pre-flight.
+            # A copy per registration so one assignment cannot reclassify a bucket.
+            annotations=spec.annotations.model_copy(),
+        )
+        self._tool_registry[spec.name] = (tool, handler)
 
-        # File Station
-        self._register_tool("list_shares", "List all available shares on the Synology NAS", TN, self._handle_list_shares)
-        self._register_tool("list_directory", "List contents of a directory on the Synology NAS. Returns detailed information about files and folders including name, type, size, and timestamps.", TN_PR({"path": {"type": "string", "description": "Directory path to list (must start with /)"}}, ["path"]), self._handle_list_directory)
-        self._register_tool("get_file_info", "Get detailed information about a specific file or directory", TN_PR({"path": {"type": "string", "description": "File or directory path (must start with /)"}}, ["path"]), self._handle_get_file_info)
-        self._register_tool("search_files", "Recursively search a directory for files and folders whose name contains the given text (case-insensitive substring match). Wildcards are not special - searching for \'report\' and \'*report*\' return the same matches.", TN_PR({"path": {"type": "string", "description": "Directory path to search in (must start with /)"}, "pattern": {"type": "string", "description": "Text to look for in the name, e.g. \'invoice\' or \'.pdf\' (case-insensitive substring)"}}, ["path", "pattern"]), self._handle_search_files)
-        self._register_tool("get_file_content", "Read a file as strict UTF-8 text or lossless structured base64", TN_PR({"path": {"type": "string", "description": "File path (must start with /)"}, "encoding": {"type": "string", "enum": ["text", "base64"], "description": "Return strict UTF-8 text (default) or structured lossless base64"}, "max_bytes": {"type": "integer", "minimum": 1, "maximum": 8388608, "description": "Maximum raw bytes to read (default: 1048576; hard maximum: 8388608)"}}, ["path"]), self._handle_get_file_content)
-        self._register_tool("rename_file", "Rename a file or directory on the Synology NAS", TN_PR({"path": {"type": "string", "description": "Full path to the file/directory to rename (must start with /)"}, "new_name": {"type": "string", "description": "New name for the file/directory (just the name, not full path)"}}, ["path", "new_name"]), self._handle_rename_file)
-        self._register_tool("move_file", "Move a file or directory to a new location on the Synology NAS", TN_PR({"source_path": {"type": "string", "description": "Full path to the file/directory to move (must start with /)"}, "destination_path": {"type": "string", "description": "Where to move it (must start with /): an existing directory to move into, or a full path whose last segment is the new name"}, "overwrite": {"type": "boolean", "description": "Whether to overwrite existing files at destination (default: false)"}}, ["source_path", "destination_path"]), self._handle_move_file)
-        self._register_tool("copy_file", "Copy one regular file server-side into an existing NAS directory and verify target path and byte count; not a transactionally consistent backup of a live database", TN_PR({"source_path": {"type": "string", "description": "Full path to the regular file to copy (must start with /)"}, "destination_folder": {"type": "string", "description": "Existing destination directory (must start with /); the filename is preserved"}, "overwrite": {"type": "boolean", "description": "Whether to overwrite an existing same-named file (default: false)"}}, ["source_path", "destination_folder"]), self._handle_copy_file)
-        self._register_tool("create_file", "Create a UTF-8 text or lossless base64-encoded file on the Synology NAS", TN_PR({"path": {"type": "string", "description": "Full path where the file should be created (must start with /)"}, "content": {"type": "string", "description": "Text or strict base64 content (default: empty string)"}, "encoding": {"type": "string", "enum": ["text", "base64"], "description": "Interpret content as UTF-8 text (default) or strict base64; decoded content is limited to 8388608 bytes"}, "overwrite": {"type": "boolean", "description": "Whether to overwrite existing file (default: false)"}}, ["path"]), self._handle_create_file)
-        self._register_tool("create_directory", "Create a new directory on the Synology NAS", TN_PR({"folder_path": {"type": "string", "description": "Parent directory path where the new folder should be created (must start with /)"}, "name": {"type": "string", "description": "Name of the new directory to create"}, "force_parent": {"type": "boolean", "description": "Whether to create parent directories if they don\'t exist (default: false)"}}, ["folder_path", "name"]), self._handle_create_directory)
-        self._register_tool("delete", "Delete a file or directory on the Synology NAS (auto-detects type)", TN_PR({"path": {"type": "string", "description": "Full path to the file/directory to delete (must start with /)"}}, ["path"]), self._handle_delete)
+    def _register_all_tools(self) -> None:
+        """Register the declarative catalog, then the conditional session tools.
 
-        # Download Station
-        self._register_tool("ds_get_info", "Get Download Station information and settings", TN, self._handle_ds_get_info)
-        self._register_tool("ds_list_tasks", "List all download tasks in Download Station", TN_P({"offset": {"type": "integer", "description": "Starting offset for pagination (default: 0)"}, "limit": {"type": "integer", "description": "Maximum number of tasks to return (default: -1 for all)"}}), self._handle_ds_list_tasks)
-        self._register_tool("ds_create_task", "Create a new download task from URL or magnet link", TN_PR({"uri": {"type": "string", "description": "Download URL or magnet link"}, "destination": {"type": "string", "description": "Destination folder path (optional)"}, "username": {"type": "string", "description": "Username for protected downloads (optional)"}, "password": {"type": "string", "description": "Password for protected downloads (optional)"}}, ["uri"]), self._handle_ds_create_task)
-        self._register_tool("ds_pause_tasks", "Pause one or more download tasks", TN_PR({"task_ids": {"type": "array", "items": {"type": "string"}, "description": "List of task IDs to pause"}}, ["task_ids"]), self._handle_ds_pause_tasks)
-        self._register_tool("ds_resume_tasks", "Resume one or more paused download tasks", TN_PR({"task_ids": {"type": "array", "items": {"type": "string"}, "description": "List of task IDs to resume"}}, ["task_ids"]), self._handle_ds_resume_tasks)
-        self._register_tool("ds_delete_tasks", "Delete one or more download tasks", TN_PR({"task_ids": {"type": "array", "items": {"type": "string"}, "description": "List of task IDs to delete"}, "force_complete": {"type": "boolean", "description": "Force delete completed tasks (default: false)"}}, ["task_ids"]), self._handle_ds_delete_tasks)
-        self._register_tool("ds_get_statistics", "Get Download Station download/upload statistics", TN, self._handle_ds_get_statistics)
-        self._register_tool("ds_list_downloaded_files", "List files in the Download Station destination folder", TN_P({"destination": {"type": "string", "description": "Destination folder to list (optional, defaults to download station\'s default)"}}), self._handle_ds_list_downloaded_files)
+        Order is preserved from `tools.ALL_TOOLS` because it is what tools/list
+        reports. Login/logout exist only when auto-login cannot establish a
+        session; they are additive but exempt from profile filtering.
 
-        # Health Monitoring
-        self._register_tool("synology_system_info", "Get Synology NAS system information: model, serial, DSM version, uptime, temperature", TN, partial(self._handle_health_call, method_name="system_info"))
-        self._register_tool("synology_utilization", "Get real-time CPU, memory, swap, and disk I/O utilization", TN, partial(self._handle_health_call, method_name="utilization"))
-        self._register_tool("synology_disk_health", "List all physical disks with SMART health status, model, temperature, and capacity", TN, partial(self._handle_health_call, method_name="disk_list"))
-        self._register_tool("synology_disk_smart", "Get detailed S.M.A.R.T. attributes for a specific physical disk", TN_PR({"disk_id": {"type": "string", "description": "Disk identifier from synology_disk_health output — either the disk id (e.g. \'sata1\', \'sda\', \'nvme0n1\') or its device path (e.g. \'/dev/sata1\')"}}, ["disk_id"]), self._handle_disk_smart)
-        self._register_tool("synology_volume_status", "List all volumes/filesystems with status, total size, used space, and RAID info", TN, partial(self._handle_health_call, method_name="volume_list"))
-        self._register_tool("synology_storage_pool", "List RAID/storage pools with RAID level, status, and member disks", TN, partial(self._handle_health_call, method_name="storage_pool_list"))
-        self._register_tool("synology_lun_list", "List all iSCSI LUNs with name, UUID, size, type, status and backing volume. To see which target a LUN is attached to, use synology_target_list.", TN, partial(self._handle_iscsi_call, method_name="lun_list"))
-        self._register_tool("synology_lun_get", "Get details for a single iSCSI LUN by name or UUID", TN_PR({"name": {"type": "string", "description": "LUN name or UUID from synology_lun_list output"}}, ["name"]), self._handle_lun_get)
-        self._register_tool("synology_network", "Get network interface status and transfer rates", TN, partial(self._handle_health_call, method_name="network_info"))
-        self._register_tool("synology_ups", "Get UPS (uninterruptible power supply) status, battery level, and power info", TN, partial(self._handle_health_call, method_name="ups_info"))
-        self._register_tool("synology_services", "List installed packages/services and their running status", TN, partial(self._handle_health_call, method_name="package_list"))
-        self._register_tool("synology_system_log", "Get recent system log entries for diagnosing issues", TN_P({"offset": {"type": "integer", "description": "Starting offset (default: 0)"}, "limit": {"type": "integer", "description": "Max entries to return (default: 50)"}}), self._handle_system_log)
-        # Updates and security posture
-        self._register_tool("synology_update_status", "Read-only. Installed DSM version, the available DSM update (version, security release, whether it reboots), its download/install state, and installed packages with updates pending plus the package auto-update policy", TN, partial(self._handle_update_call, method_name="update_status"))
-        self._register_tool("synology_security_posture", "Read-only. QuickConnect, auto-block and its allow list, Telnet/SSH, DSM's HTTP-to-HTTPS redirect, firewall, 2FA enforcement, admin/guest account state, administrators group members (DSM user accounts only; non-user members such as service accounts are omitted), and Security Advisor's last result and open findings", TN, self._handle_security_posture)
-        self._register_tool("synology_terminal_set", "Turn Telnet and/or SSH on or off (Control Panel > Terminal & SNMP). Omitted settings and the SSH port are kept. Requires confirm=true. Returns before/after.", TN_PR({
-            "enable_telnet": {"type": "boolean", "description": "Telnet on (true) or off (false). Omit to keep."},
-            "enable_ssh": {"type": "boolean", "description": "SSH on (true) or off (false). Omit to keep."},
-            "confirm": {"type": "boolean", "description": "Must be true."},
-        }, ["confirm"]), self._handle_terminal_set)
-        self._register_tool("synology_autoblock_set", "Configure auto-block (Security > Protection). Omitted settings are kept. Only an actual enable transition is refused while the allow list is empty. Requires confirm=true. Returns before/after.", TN_PR({
-            "enable": {"type": "boolean", "description": "Auto-block on or off. Omit to keep."},
-            "attempts": {"type": "integer", "description": "Failed login attempts that trigger a block."},
-            "within_minutes": {"type": "integer", "description": "Window, in minutes, the attempts are counted over."},
-            "expire_days": {"type": "integer", "description": "Days until a block lifts; 0 means never."},
-            "confirm": {"type": "boolean", "description": "Must be true."},
-        }, ["confirm"]), self._handle_autoblock_set)
-        self._register_tool("synology_autoblock_allow_add", "Add entries to the auto-block allow list, which are never blocked: an IP, a subnet as ip/mask or ip/prefix (192.168.0.0/22), or a range a~b. Requires confirm=true. Returns before/after.", TN_PR({
-            "entries": {"type": "array", "items": {"type": "string"}, "description": "IPs, subnets or ranges to allow."},
-            "confirm": {"type": "boolean", "description": "Must be true."},
-        }, ["entries", "confirm"]), partial(self._handle_allow_list, method_name="add_allow_list"))
-        self._register_tool("synology_autoblock_allow_remove", "Remove entries from the auto-block allow list, named exactly as synology_security_posture lists them. Requires confirm=true. Returns before/after.", TN_PR({
-            "entries": {"type": "array", "items": {"type": "string"}, "description": "Entries to remove."},
-            "confirm": {"type": "boolean", "description": "Must be true."},
-        }, ["entries", "confirm"]), partial(self._handle_allow_list, method_name="remove_allow_list"))
-        self._register_tool("synology_https_redirect_set", "Turn DSM's automatic HTTP-to-HTTPS redirect on or off (Login Portal > DSM). DSM restarts its web server. Requires confirm=true. Returns before/after.", TN_PR({
-            "enable": {"type": "boolean", "description": "Redirect on (true) or off (false)."},
-            "confirm": {"type": "boolean", "description": "Must be true."},
-        }, ["enable", "confirm"]), self._handle_https_redirect_set)
-        self._register_tool("synology_dsm_update_download", "Download the available DSM update. Installs nothing. Requires confirm=true.", TN_PR({
-            "confirm": {"type": "boolean", "description": "Must be true. Downloads the DSM update onto the NAS."},
-        }, ["confirm"]), self._handle_dsm_update_download)
-        self._register_tool("synology_dsm_update_install", "Install a downloaded DSM update, after DSM's own pre-install checks. Without confirm=true it only runs the checks and returns blockers, warnings and any EULA. The NAS may reboot.", TN_P({
-            "confirm": {"type": "boolean", "description": "Must be true to install. Omit to run the pre-install checks only."},
-            "accept_warnings": {"type": "boolean", "description": "Proceed past DSM's soft warnings (its confirm dialog). Default false."},
-            "accept_eula": {"type": "boolean", "description": "Accept the update's terms when DSM requires it. Default false."},
-        }), self._handle_dsm_update_install)
-
-        # Task Scheduler (Control Panel > Task Scheduler) - user-defined scripts
-        self._register_tool("synology_task_list", "Read-only. Task Scheduler tasks: name, id, kind (triggered at bootup/shutdown, or scheduled), owner, enabled, the script, schedule, last run and exit status, plus whether DSM is saving task output.", TN_P({
-            "name": {"type": "string", "description": "Only the task with this exact name. Omit for all."},
-        }), self._handle_task_list)
-        self._register_tool("synology_task_set", "Create, or update by name, a user-defined script task: triggered at bootup/shutdown or on a schedule, owned by root (default) or another user. A root task re-confirms the configured account's password, as DSM's UI does. Requires confirm=true. Returns before/after read back.", TN_PR({
-            "name": {"type": "string", "description": "Task name; an existing task with this name is updated."},
-            "script": {"type": "string", "description": "Shell commands to run (max 8192 characters)."},
-            "trigger": {"type": "string", "enum": ["bootup", "shutdown", "schedule"], "description": "bootup/shutdown for a triggered task, schedule for a scheduled one. DSM cannot change a task between these in place."},
-            "owner": {"type": "string", "description": "DSM user the script runs as. Default root."},
-            "enable": {"type": "boolean", "description": "Enabled. Default true."},
-            "schedule": {"type": "object", "description": "For trigger=schedule: {repeat: daily|weekly|once, week_days: [0=Sun..6] (daily/weekly, default all), date: 'YYYY/M/D' (once), hour: 0-23, minute: 0-59}.", "properties": {
-                "repeat": {"type": "string", "enum": ["daily", "weekly", "once"]},
-                "week_days": {"type": "array", "items": {"type": "integer"}},
-                "date": {"type": "string"},
-                "hour": {"type": "integer"},
-                "minute": {"type": "integer"},
-            }},
-            "notify_mail": {"type": "string", "description": "Email DSM notifies after each run. Omit for no notification."},
-            "notify_only_on_error": {"type": "boolean", "description": "With notify_mail, only notify when the script exits non-zero."},
-            "id": {"type": "integer", "description": "Task id, only needed when several tasks share the name."},
-            "confirm": {"type": "boolean", "description": "Must be true."},
-        }, ["name", "script", "trigger"]), self._handle_task_set)
-        self._register_tool("synology_task_run", "Run a Task Scheduler task now. With wait_seconds, wait up to that long (max 300) and return the run's exit status and output. Requires confirm=true.", TN_PR({
-            "name": {"type": "string", "description": "Task name."},
-            "id": {"type": "integer", "description": "Task id, only needed when several tasks share the name."},
-            "wait_seconds": {"type": "integer", "description": "Seconds to wait for the run to finish. Default 0 (return once started)."},
-            "confirm": {"type": "boolean", "description": "Must be true. The script really runs, as its owner."},
-        }, ["name"]), self._handle_task_run)
-        self._register_tool("synology_task_result", "Read-only. A task's latest run (or result_id): trigger, start/stop time, exit code, and its script output when DSM's 'Save output results' was on for that run.", TN_PR({
-            "name": {"type": "string", "description": "Task name."},
-            "id": {"type": "integer", "description": "Task id, only needed when several tasks share the name."},
-            "result_id": {"type": "integer", "description": "A specific run, as a previous result reported it. Default: the latest."},
-        }, ["name"]), self._handle_task_result)
-        self._register_tool("synology_task_delete", "Delete a Task Scheduler task. Refused while another triggered task depends on it. Requires confirm=true. Returns what was deleted.", TN_PR({
-            "name": {"type": "string", "description": "Task name."},
-            "id": {"type": "integer", "description": "Task id, only needed when several tasks share the name."},
-            "confirm": {"type": "boolean", "description": "Must be true."},
-        }, ["name"]), self._handle_task_delete)
-        self._register_tool("synology_task_output_set", "Turn Task Scheduler's 'Save output results' on or off. Only runs made while it is on have output to read. Requires confirm=true. Returns before/after.", TN_PR({
-            "enable": {"type": "boolean", "description": "Save task output (true) or not (false)."},
-            "output_path": {"type": "string", "description": "Shared-folder path to save it under, e.g. 'docker/task-logs'. Required when enabling with none set; kept when omitted."},
-            "confirm": {"type": "boolean", "description": "Must be true."},
-        }, ["enable"]), self._handle_task_output_set)
-
-        # SAN Manager (iSCSI) - LUN and target provisioning
-        self._register_tool("synology_lun_create", "Create an iSCSI LUN on a volume. Returns its uuid and lun_id. On a btrfs volume DSM provisions thin by default.", TN_PR({
-            "name": {"type": "string", "description": "LUN name, e.g. 'macmini-dev'"},
-            "location": {"type": "string", "description": "Volume path to create it on, e.g. '/volume2'"},
-            "size": {"type": "integer", "description": "Size in BYTES (e.g. 536870912000 for 500 GB)"},
-            "type": {"type": "string", "description": "LUN type. 'thin' (default, DSM 'BLUN') or 'advanced'/'file'; a raw DSM type name such as BLUN, ADV, THIN or FILE is passed through unchanged. Note lowercase 'thin' means BLUN, while uppercase 'THIN' is the distinct legacy DSM type. Thick types were refused on the btrfs volume this was tested against; DSM decides, and its error is reported as given."},
-            "description": {"type": "string", "description": "Optional free-text description stored on the LUN"},
-        }, ["name", "location", "size"]), self._handle_lun_create)
-        self._register_tool("synology_lun_delete", "DESTRUCTIVE. Permanently delete an iSCSI LUN and everything stored on it. Requires confirm=true.", TN_PR({
-            "uuid": {"type": "string", "description": "LUN UUID from synology_lun_list"},
-            "confirm": {"type": "boolean", "description": "Must be true. Guards against deleting a LUN by accident; there is no undo."},
-        }, ["uuid", "confirm"]), self._handle_lun_delete)
-        self._register_tool("synology_target_list", "List iSCSI targets with IQN, auth type, enabled state and the LUNs mapped to each", TN, partial(self._handle_iscsi_call, method_name="target_list"))
-        self._register_tool("synology_target_get", "Get a single iSCSI target by its numeric target_id", TN_PR({"target_id": {"type": "integer", "description": "Numeric target_id from synology_target_list"}}, ["target_id"]), self._handle_target_get)
-        self._register_tool("synology_target_create", "Create an iSCSI target. Returns its target_id. Leave chap_user/chap_password unset for a target with no authentication.", TN_PR({
-            "name": {"type": "string", "description": "Target name, e.g. 'macmini-dev'"},
-            "iqn": {"type": "string", "description": "Full IQN. Defaults to iqn.2000-01.com.synology:<name>."},
-            "chap_user": {"type": "string", "description": "CHAP username. Must be given together with chap_password; supplying only one is refused rather than silently creating an unauthenticated target."},
-            "chap_password": {"type": "string", "description": "CHAP password (12-16 chars per DSM). Must be given together with chap_user."},
-            "max_sessions": {"type": "integer", "description": "Max concurrent sessions; 0 (default) means DSM's default, no explicit cap."},
-        }, ["name"]), self._handle_target_create)
-        self._register_tool("synology_target_delete", "DESTRUCTIVE. Delete an iSCSI target. Mapped LUNs survive but become unreachable over iSCSI. Requires confirm=true.", TN_PR({
-            "target_id": {"type": "integer", "description": "Numeric target_id from synology_target_list"},
-            "confirm": {"type": "boolean", "description": "Must be true. Guards against disconnecting a live initiator by accident."},
-        }, ["target_id", "confirm"]), self._handle_target_delete)
-        self._register_tool("synology_target_map_lun", "Map one or more LUNs to an iSCSI target, making them visible to initiators that connect to it", TN_PR({
-            "target_id": {"type": "integer", "description": "Numeric target_id from synology_target_list"},
-            "lun_uuids": {"type": "array", "items": {"type": "string"}, "description": "LUN UUIDs from synology_lun_list"},
-        }, ["target_id", "lun_uuids"]), self._handle_target_map_lun)
-        self._register_tool("synology_target_unmap_lun", "DESTRUCTIVE. Unmap one or more LUNs from an iSCSI target, disconnecting them from any initiator currently using them. The LUNs themselves are not deleted. Requires confirm=true.", TN_PR({
-            "target_id": {"type": "integer", "description": "Numeric target_id from synology_target_list"},
-            "lun_uuids": {"type": "array", "items": {"type": "string"}, "description": "LUN UUIDs from synology_lun_list"},
-            "confirm": {"type": "boolean", "description": "Must be true. Unmapping takes storage away from a live initiator."},
-        }, ["target_id", "lun_uuids", "confirm"]), self._handle_target_unmap_lun)
-
-        self._register_tool("synology_health_summary", "Get a combined health overview: system info, CPU/memory utilization, disk health, volume status, storage pools, network, and UPS — all in one call", TN, partial(self._handle_health_call, method_name="health_summary"))
-
-        # Container Manager
-        CI = {  # noqa: N806
-            "type": "object",
-            "properties": {
-                "nas_name": {"type": "string", "description": "NAS identifier from secrets.json (e.g. \'nas1\', \'nas2\')"},
-                "base_url": {"type": "string", "description": "Synology NAS base URL (alternative to nas_name)"},
-            },
-            "required": [],
-        }
-        self._register_tool("synology_container_list", "List Container Manager containers", CI | {"properties": {**CI["properties"], "offset": {"type": "integer", "description": "Pagination offset"}, "limit": {"type": "integer", "description": "Maximum containers to return"}, "container_type": {"type": "string", "description": "Container filter (default: all)"}}}, partial(self._handle_container_call, method_name="list"))
-        self._register_tool("synology_container_health_summary", "Summarize container status, health, restart counts, and images", CI, partial(self._handle_container_call, method_name="health_summary"))
-        self._register_tool("synology_container_disk_usage", "Show Docker disk usage without changing anything", CI, partial(self._handle_container_call, method_name="disk_usage"))
-        self._register_tool("synology_container_get", "Get detailed information about a specific container", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Container name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="get"))
-        self._register_tool("synology_container_start", "Start a container", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Container name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="start"))
-        self._register_tool("synology_container_stop", "Stop a running container", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Container name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="stop"))
-        self._register_tool("synology_container_restart", "Restart a container", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Container name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="restart"))
-        self._register_tool("synology_container_delete", "Delete a container", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Container name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="delete"))
-        self._register_tool("synology_container_logs", "Get logs from a container", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Container name (e.g. \'watchtower\')"}, "since": {"type": "string", "description": "Return logs since this timestamp (optional)"}, "offset": {"type": "integer", "description": "Pagination offset (default: 0)", "minimum": 0}, "limit": {"type": "integer", "description": "Max lines to return (default: 1000)", "minimum": 1}}, "required": ["name"]}, partial(self._handle_container_call, method_name="logs"))
-        self._register_tool("synology_container_resource", "Get resource usage for a container", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Container name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="resource"))
-        self._register_tool("synology_container_project_list", "List Docker Compose projects", CI, partial(self._handle_container_call, method_name="project_list"))
-        self._register_tool("synology_container_project_get", "Get Docker Compose project details with Compose, environment, and secret fields omitted", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="project_get"))
-        self._register_tool("synology_container_project_create", "Create and save a Docker Compose project definition; run project_build to materialize it", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}, "content": {"type": "string", "description": "Docker Compose YAML content"}, "share_path": {"type": "string", "description": "Share path where the compose file is stored"}, "enable_service_portal": {"type": "boolean", "description": "Enable Synology service portal (default: false)"}, "service_portal_name": {"type": "string", "description": "Optional service portal name"}, "service_portal_port": {"type": "integer", "description": "Optional service portal port"}, "service_portal_protocol": {"type": "string", "description": "Service portal protocol (default: http)"}}, "required": ["name", "share_path", "content"]}, partial(self._handle_container_call, method_name="project_create"))
-        self._register_tool("synology_container_project_update", "Update a Docker Compose project", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}, "content": {"type": "string", "description": "New Docker Compose YAML content"}}, "required": ["name", "content"]}, partial(self._handle_container_call, method_name="project_update"))
-        self._register_tool("synology_container_project_start", "Start Docker Compose project services", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="project_start"))
-        self._register_tool("synology_container_project_stop", "Stop Docker Compose project services", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="project_stop"))
-        self._register_tool("synology_container_project_restart", "Restart Docker Compose project services", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="project_restart"))
-        self._register_tool("synology_container_project_build", "Materialize or rebuild a saved Docker Compose project", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="project_build"))
-        self._register_tool("synology_container_project_clean", "Clean Docker Compose project resources", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="project_clean"))
-        self._register_tool("synology_container_project_delete", "Delete a Docker Compose project", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Project name (e.g. \'watchtower\')"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="project_delete"))
-        self._register_tool("synology_container_image_list", "List Docker images", CI, partial(self._handle_container_call, method_name="image_list"))
-        self._register_tool("synology_container_image_get", "Get details of a specific Docker image", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Image repository name (e.g. \'nginx\')"}, "tag": {"type": "string", "description": "Image tag (default: latest)"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="image_get"))
-        self._register_tool("synology_container_image_delete", "Delete a Docker image", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Image repository name (e.g. \'nginx\')"}, "tag": {"type": "string", "description": "Image tag (default: latest)"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="image_delete"))
-        self._register_tool("synology_container_image_prune_preview", "Preview unused Docker images without deleting anything", CI, partial(self._handle_container_call, method_name="image_prune_preview"))
-        self._register_tool("synology_container_image_prune", "Remove Docker images unused by any container; preserves containers, networks, and build cache", CI, partial(self._handle_container_call, method_name="image_prune"))
-        self._register_tool("synology_container_image_pull", "Pull a Docker image from a registry", CI | {"properties": {**CI["properties"], "repository": {"type": "string", "description": "Image repository name (e.g. \'nginx\')"}, "tag": {"type": "string", "description": "Image tag (default: latest)"}}, "required": ["repository"]}, partial(self._handle_container_call, method_name="image_pull"))
-        self._register_tool("synology_container_registry_list", "List configured Docker registries", CI, partial(self._handle_container_call, method_name="registry_list"))
-        self._register_tool("synology_container_registry_search", "Search for images in a Docker registry", CI | {"properties": {**CI["properties"], "query": {"type": "string", "description": "Search query for image name"}, "offset": {"type": "integer", "description": "Pagination offset (default: 0)"}, "limit": {"type": "integer", "description": "Max results to return (default: 50)"}}, "required": ["query"]}, partial(self._handle_container_call, method_name="registry_search"))
-        self._register_tool("synology_container_registry_tags", "List tags for a repository in a Docker registry", CI | {"properties": {**CI["properties"], "repository": {"type": "string", "description": "Image repository name (e.g. \'nginx\')"}, "tag": {"type": "string", "description": "Image tag (default: latest)"}}, "required": ["repository"]}, partial(self._handle_container_call, method_name="registry_tags"))
-        self._register_tool("synology_container_registry_download", "Download a Docker image from a registry", CI | {"properties": {**CI["properties"], "repository": {"type": "string", "description": "Image repository name (e.g. \'nginx\')"}, "tag": {"type": "string", "description": "Image tag (default: latest)"}}, "required": ["repository"]}, partial(self._handle_container_call, method_name="registry_download"))
-        self._register_tool("synology_container_network_list", "List Docker networks", CI, partial(self._handle_container_call, method_name="network_list"))
-        self._register_tool("synology_container_network_get", "Get details of a Docker network", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Network name"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="network_get"))
-        self._register_tool("synology_container_network_create", "Create a Docker network", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Network name"}, "driver": {"type": "string", "description": "Network driver (default: bridge)"}, "subnet": {"type": "string", "description": "Subnet CIDR (optional)"}, "gateway": {"type": "string", "description": "Gateway IP (optional)"}, "ip_range": {"type": "string", "description": "IP range (optional)"}, "enable_ipv6": {"type": "boolean", "description": "Enable IPv6 (default: false)"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="network_create"))
-        self._register_tool("synology_container_network_delete", "Delete a Docker network", CI | {"properties": {**CI["properties"], "name": {"type": "string", "description": "Network name"}}, "required": ["name"]}, partial(self._handle_container_call, method_name="network_delete"))
-
-        # NFS Management
-        self._register_tool("synology_nfs_status", "Get NFS service status and configuration (enabled/disabled, NFSv4 settings)", TN, partial(self._handle_nfs_call, method_name="nfs_status"))
-        self._register_tool("synology_nfs_enable", "Enable or disable the NFS file service on the Synology NAS", TN_P({"enable": {"type": "boolean", "description": "True to enable NFS, false to disable (default: true)"}, "nfs_v4": {"type": "boolean", "description": "Enable NFSv4 support (default: false)"}}), self._handle_nfs_enable)
-        self._register_tool("synology_nfs_list_shares", "List all shared folders with their NFS access permissions", TN, partial(self._handle_nfs_call, method_name="list_shares"))
-        self._register_tool("synology_nfs_set_permission", "Set NFS client access permissions on a shared folder (IP/subnet, read/write, squash options)", TN_PR({"share_name": {"type": "string", "description": "Name of the shared folder (e.g. \'media\', \'backups\')"}, "client_ip": {"type": "string", "description": "Client IP or subnet (e.g. \'192.168.1.0/24\', \'10.0.0.5\')"}, "privilege": {"type": "string", "enum": ["readonly", "readwrite"], "description": "Access level (default: readwrite)"}, "squash": {"type": "string", "enum": ["root_squash", "no_root_squash", "all_squash"], "description": "Squash option for root user mapping (default: root_squash)"}, "security": {"type": "string", "enum": ["sys", "krb5", "krb5i", "krb5p"], "description": "Security mode (default: sys/AUTH_SYS)"}}, ["share_name", "client_ip"]), self._handle_nfs_set_permission)
-        self._register_tool("synology_create_share", "Create a new shared folder on a Synology NAS volume", TN_PR({"share_name": {"type": "string", "description": "Name of the shared folder to create (e.g. \'rag-corpus\')"}, "vol_path": {"type": "string", "description": "Volume path where the share will be created (e.g. \'/volume1\', \'/volume2\')"}, "description": {"type": "string", "description": "Optional description for the shared folder"}, "enable_recycle_bin": {"type": "boolean", "description": "Enable recycle bin for deleted files (default: true)"}, "recycle_bin_admin_only": {"type": "boolean", "description": "Restrict recycle bin access to administrators only (default: true)"}}, ["share_name", "vol_path"]), self._handle_create_share)
-
-        # Login Portal reverse proxy
-        RP_FIELDS = {  # noqa: N806
-            "description": {"type": "string", "description": "Entry description shown in DSM. DSM has no name field, so this is the entry's human-readable handle and must be unique."},
-            "source_protocol": {"type": "string", "enum": ["HTTP", "HTTPS"], "description": "Protocol of the public listener (default: HTTPS)"},
-            "source_hostname": {"type": "string", "description": "Host name the listener answers to, e.g. 'app.example.com'. No scheme or path."},
-            "source_port": {"type": "integer", "description": "Port of the public listener (default: 443)"},
-            "destination_protocol": {"type": "string", "enum": ["HTTP", "HTTPS"], "description": "Protocol used to reach the destination (default: HTTP)"},
-            "destination_hostname": {"type": "string", "description": "Host name or IP requests are proxied to, e.g. 'localhost' or '192.168.1.10'. No scheme or path."},
-            "destination_port": {"type": "integer", "description": "Port requests are proxied to"},
-            "hsts": {"type": "boolean", "description": "Send Strict-Transport-Security. Requires an HTTPS source."},
-            "websocket": {"type": "boolean", "description": "Add DSM's WebSocket header pair (Upgrade/Connection)"},
-            "custom_headers": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "string"}}, "required": ["name"]}, "description": "Extra request headers for the destination; values may use nginx variables such as $scheme. Use `websocket` for the Upgrade/Connection pair."},
-            "access_control_profile": {"type": "string", "description": "UUID of an access control profile from synology_access_control_profile_list. On update, an empty string removes the profile."},
-            "proxy_connect_timeout": {"type": "integer", "description": "Seconds to wait when connecting to the destination (default: 60)"},
-            "proxy_read_timeout": {"type": "integer", "description": "Seconds to wait for a response from the destination (default: 60)"},
-            "proxy_send_timeout": {"type": "integer", "description": "Seconds to wait while sending to the destination (default: 60)"},
-        }
-        self._register_tool("synology_reverse_proxy_list", "List Login Portal reverse proxy entries (Control Panel > Login Portal > Advanced > Reverse Proxy) with source, destination, HSTS, WebSocket, headers and access control profile", TN, partial(self._handle_reverse_proxy_call, method_name="list_entries"))
-        self._register_tool("synology_reverse_proxy_get", "Get one reverse proxy entry by UUID or by its description", TN_PR({"uuid_or_description": {"type": "string", "description": "Entry UUID or description from synology_reverse_proxy_list"}}, ["uuid_or_description"]), self._handle_reverse_proxy_get)
-        self._register_tool("synology_access_control_profile_list", "List Login Portal access control profiles that a reverse proxy entry can reference", TN, partial(self._handle_reverse_proxy_call, method_name="list_access_control_profiles"))
-        self._register_tool("synology_reverse_proxy_create", "Create a reverse proxy entry. Takes effect immediately. Refused if the description is already in use.", TN_PR(RP_FIELDS, ["description", "source_hostname", "destination_hostname", "destination_port"]), self._handle_reverse_proxy_create)
-        self._register_tool("synology_reverse_proxy_update", "Change fields of an existing reverse proxy entry; fields not given keep their value. Takes effect immediately, so a wrong destination makes the site unreachable.", TN_PR({"uuid": {"type": "string", "description": "Entry UUID from synology_reverse_proxy_list"}, **RP_FIELDS}, ["uuid"]), self._handle_reverse_proxy_update)
-        self._register_tool("synology_reverse_proxy_delete", "DESTRUCTIVE. Delete a reverse proxy entry; the site it served stops answering. Requires confirm=true.", TN_PR({
-            "uuid": {"type": "string", "description": "Entry UUID from synology_reverse_proxy_list"},
-            "confirm": {"type": "boolean", "description": "Must be true. Guards against taking a live site offline by accident."},
-        }, ["uuid", "confirm"]), self._handle_reverse_proxy_delete)
-
-        # User Management
-        self._register_tool("synology_list_users", "List all local users on the Synology NAS", TN, partial(self._handle_usermgr_call, method_name="list_users"))
-        self._register_tool("synology_get_user", "Get detailed information about a specific user", TN_PR({"name": {"type": "string", "description": "Username to look up"}}, ["name"]), self._handle_usermgr_get_user)
-        self._register_tool("synology_create_user", "Create a new local user on the Synology NAS", TN_PR({"name": {"type": "string", "description": "Username for the new account"}, "password": {"type": "string", "description": "Password for the new account"}, "description": {"type": "string", "description": "User description (optional)"}, "email": {"type": "string", "description": "User email address (optional)"}, "cannot_chg_passwd": {"type": "boolean", "description": "Prevent user from changing password (default: false)"}, "passwd_never_expire": {"type": "boolean", "description": "Password never expires (default: true)"}}, ["name", "password"]), self._handle_usermgr_create_user)
-        self._register_tool("synology_set_user", "Modify an existing user (rename, change password, enable/disable)", TN_PR({"name": {"type": "string", "description": "Target username to modify"}, "new_name": {"type": "string", "description": "Rename the user (optional)"}, "password": {"type": "string", "description": "New password (optional)"}, "description": {"type": "string", "description": "New description (optional)"}, "email": {"type": "string", "description": "New email (optional)"}, "expired": {"type": "string", "enum": ["normal", "now"], "description": "\'normal\' = active, \'now\' = disabled"}}, ["name"]), self._handle_usermgr_set_user)
-        self._register_tool("synology_delete_user", "Delete a local user from the Synology NAS", TN_PR({"name": {"type": "string", "description": "Username to delete"}}, ["name"]), self._handle_usermgr_delete_user)
-        self._register_tool("synology_list_groups", "List all local groups on the Synology NAS", TN, partial(self._handle_usermgr_call, method_name="list_groups"))
-        self._register_tool("synology_list_group_members", "List members of a specific group. Only DSM user accounts are enumerated — non-user members (e.g. service accounts like 'Virtualization' that appear in /etc/group) are omitted, so do not treat this as an authoritative privileged-group audit", TN_PR({"group": {"type": "string", "description": "Group name to list members of"}}, ["group"]), self._handle_usermgr_list_group_members)
-        self._register_tool("synology_add_user_to_group", "Add a user to one or more groups. DSM applies this as an async batch task; the tool polls the group listing and reports `verified` — check it, since `success` alone only means the task was queued", TN_PR({"username": {"type": "string", "description": "Username to add to groups"}, "groups": {"type": "array", "items": {"type": "string"}, "description": "List of group names to join"}}, ["username", "groups"]), self._handle_usermgr_add_to_group)
-        self._register_tool("synology_remove_user_from_group", "Remove a user from one or more groups. DSM applies this as an async batch task; the tool polls the group listing and reports `verified` — check it, since `success` alone only means the task was queued", TN_PR({"username": {"type": "string", "description": "Username to remove from groups"}, "groups": {"type": "array", "items": {"type": "string"}, "description": "List of group names to leave"}}, ["username", "groups"]), self._handle_usermgr_remove_from_group)
-        self._register_tool("synology_get_user_permissions", "Get shared folder permissions for a user", TN_PR({"name": {"type": "string", "description": "Username to check permissions for"}}, ["name"]), self._handle_usermgr_get_permissions)
-        self._register_tool("synology_set_user_permissions", "Set shared folder permissions for a user (read/write/deny per folder)", TN_PR({"name": {"type": "string", "description": "Username to set permissions for"}, "permissions": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string", "description": "Shared folder name"}, "is_writable": {"type": "boolean", "description": "Grant write access"}, "is_deny": {"type": "boolean", "description": "Deny access entirely"}}, "required": ["name"]}, "description": "List of folder permission objects"}}, ["name", "permissions"]), self._handle_usermgr_set_permissions)
-
-        # Conditional: login/logout only when auto-login is not available
+        A domain named in `MCP_DISABLED_TOOL_DOMAINS` is withheld before the
+        profile filter runs, so it is absent from tools/list and uncallable.
+        """
+        withheld = self._disabled_tool_names()
+        for spec in ALL_TOOLS:
+            if spec.name in withheld:
+                self._withheld_tools += 1
+                self._withheld_by_domain += 1
+                continue
+            # Useless without a directory to read from, so it costs a client
+            # nothing in tools/list until the operator configures one.
+            if spec.name == "upload_file" and not config.upload_dir:
+                continue
+            self._register_tool(spec)
         if not config.auto_login or not config.has_synology_credentials():
-            self._register_tool(
-                "synology_login",
-                "Authenticate with Synology NAS and establish session.\n\n2FA/OTP accounts: pass `otp_code` on the first login only; DSM will issue a `device_id` in the response, which you can persist into settings.json to skip OTP on future logins. If you already have a `device_id`, pass it instead of `otp_code` — DSM treats trusted devices as already authenticated.",
-                {
-                    "type": "object",
-                    "properties": {
-                        "base_url": {"type": "string", "description": "Synology NAS base URL (e.g., https://192.168.1.100:5001)"},
-                        "username": {"type": "string", "description": "Username for authentication"},
-                        "password": {"type": "string", "description": "Password for authentication"},
-                        "otp_code": {"type": "string", "description": "One-time 6-digit code from the user\'s authenticator. Required only on the first 2FA login for a new device. Ignored when `device_id` is also given."},
-                        "device_id": {"type": "string", "description": "Long-lived trusted-device token previously issued by DSM (returned as `did` in a successful 2FA login). When supplied, DSM skips the OTP step. Preferred over `otp_code` for repeated logins."},
-                    },
-                    "required": ["base_url", "username", "password"],
-                },
-                self._handle_login,
+            for spec in (LOGIN_TOOL, LOGOUT_TOOL):
+                if spec.name in withheld:
+                    self._withheld_tools += 1
+                    self._withheld_by_domain += 1
+                    continue
+                self._register_tool(spec)
+
+    def _disabled_tool_names(self) -> set:
+        """Names held by a disabled domain.
+
+        An unknown domain name is a configuration error, not a silently empty
+        filter: dropping the name would leave the domain exposed when the
+        operator asked for it to be withheld, and the typo would only surface
+        later as a surprise.
+        """
+        unknown = [d for d in config.disabled_tool_domains if d not in DOMAINS]
+        if unknown:
+            raise ValueError(
+                f"Unknown tool domain(s) in MCP_DISABLED_TOOL_DOMAINS: {', '.join(unknown)}. "
+                f"Valid domains: {', '.join(sorted(DOMAINS))}"
             )
-            self._register_tool(
-                "synology_logout",
-                "Logout from Synology NAS session",
-                {
-                    "type": "object",
-                    "properties": {
-                        "base_url": {"type": "string", "description": "Synology NAS base URL"},
-                    },
-                    "required": ["base_url"],
-                },
-                self._handle_logout,
-            )
+        return {
+            spec.name
+            for domain in config.disabled_tool_domains
+            for spec in DOMAINS[domain]
+        }
 
     def _get_tool_definitions(self):
         """Get tool definitions from the registry."""
@@ -627,6 +498,39 @@ class SynologyMCPServer:
             inst_dict.pop(base_url, None)
 
         return base_url
+
+    @staticmethod
+    def _write_error(code: str, exc: ValueError) -> "ToolFailureError":
+        return tool_failure(code, str(exc))
+
+    def _admit_write_args(
+        self, tool: str, arguments: dict, base_url: str
+    ) -> dict[str, str]:
+        """Canonical arguments for one File Station write, or a refusal error."""
+        try:
+            return admit_write(
+                tool, arguments, config.file_station_write_paths_for(base_url)
+            )
+        except PathOutsideRootsError as exc:
+            raise self._write_error("path_outside_roots", exc) from exc
+        except ValueError as exc:
+            raise self._write_error("invalid_write_path", exc) from exc
+
+    async def _base_url_for(self, arguments: dict) -> str:
+        """Resolve the target NAS without blocking the event loop."""
+        return await asyncio.to_thread(self._get_base_url, arguments)
+
+    async def _filestation_for(
+        self, arguments: dict, base_url: str | None = None
+    ) -> tuple[str, SynologyFileStation]:
+        """Resolve a NAS and its File Station client in one step.
+
+        Write handlers pass `base_url` after admission so that a refused target
+        is reported before a missing session, preserving the guard order.
+        """
+        if base_url is None:
+            base_url = await self._base_url_for(arguments)
+        return base_url, self._get_filestation(base_url)
 
     def _get_filestation(self, base_url: str) -> SynologyFileStation:
         """Get or create FileStation instance for a base URL."""
@@ -797,7 +701,8 @@ class SynologyMCPServer:
     def _credentials_for(base_url: str) -> Optional[dict]:
         """The configured NAS entry whose base_url is `base_url`, if any."""
         wanted = base_url.rstrip("/")
-        for name in config.get_nas_names() or [None]:
+        names: list[Optional[str]] = list(config.get_nas_names()) or [None]
+        for name in names:
             nas_cfg = config.get_synology_config(name)
             if (nas_cfg.get("base_url") or "").rstrip("/") == wanted:
                 return nas_cfg
@@ -830,9 +735,9 @@ class SynologyMCPServer:
             logger.warning("No Synology credentials configured")
             return
 
-        nas_names = config.get_nas_names()
+        # A List[str] normally; [None] marks the legacy single-NAS .env case.
+        nas_names: list[Optional[str]] = list(config.get_nas_names())
         if not nas_names:
-            # Legacy single-NAS from .env
             nas_names = [None]
 
         success_count = 0
@@ -909,20 +814,328 @@ class SynologyMCPServer:
             },
         }
 
+    #: Protocol revision that replaced server-initiated requests with the
+    #: multi-round-trip `input_required` pattern.
+    _MRTR_VERSION = "2026-07-28"
+
+    @staticmethod
+    def _at_least(version: Optional[str], minimum: str) -> bool:
+        def parts(value: str) -> tuple[int, ...]:
+            try:
+                return tuple(int(piece) for piece in value.split("-"))
+            except (AttributeError, ValueError):
+                return ()
+
+        return parts(version or "") >= parts(minimum)
+
+    def _supports_confirmation_round_trip(
+        self, ctx: Optional[ServerRequestContext]
+    ) -> bool:
+        """Whether this connection can answer an inline form elicitation."""
+        if ctx is None or not self._at_least(ctx.protocol_version, self._MRTR_VERSION):
+            return False
+        capabilities = getattr(ctx.session, "client_capabilities", None)
+        elicitation = getattr(capabilities, "elicitation", None) if capabilities else None
+        if elicitation is None:
+            return False
+        # The spec's backwards-compat rule: an empty elicitation capability
+        # means form mode only (url unsupported, form implicitly declared).
+        form = getattr(elicitation, "form", None)
+        url = getattr(elicitation, "url", None)
+        return form is not None or (form is None and url is None)
+
+    def _confirmation_plan(self, name: str, arguments: dict) -> str:
+        details = {k: v for k, v in (arguments or {}).items() if k != "content"}
+        if "content" in (arguments or {}):
+            content = str(arguments["content"])
+            details["content_bytes"] = len(content.encode())
+            details["content_sha256"] = hashlib.sha256(content.encode()).hexdigest()
+        return (
+            f"Approve {name} with {json.dumps(redact(details), ensure_ascii=False)}? "
+            "This may overwrite or permanently delete data. Trash availability "
+            "is not guaranteed."
+        )
+
+    def _confirmation_error(self, name: str, message: str) -> ToolFailureError:
+        return ToolFailureError(
+            {
+                "success": False,
+                "error": {
+                    "code": "confirmation_required",
+                    "message": message,
+                    "tool": name,
+                    "next": (
+                        "Use a client supporting MCP 2026-07-28 form elicitation "
+                        "and approve the exact operation in its confirmation UI."
+                    ),
+                },
+            }
+        )
+
+    def _confirmation_target(self, name: str, arguments: dict) -> str:
+        """Resolve the approved NAS without logging in or mutating sessions."""
+        nas_name = arguments.get("nas_name")
+        if nas_name:
+            target = getattr(self, "nas_name_map", {}).get(nas_name)
+            if not target and nas_name in config.nas_configs:
+                target = config.get_synology_config(nas_name).get("base_url")
+            if not target and not config.nas_configs and nas_name == "default":
+                target = config.get_synology_config().get("base_url")
+        elif arguments.get("base_url"):
+            target = arguments["base_url"]
+        elif getattr(self, "sessions", {}):
+            target = next(iter(self.sessions))
+        elif len(config.nas_configs) == 1 or not config.nas_configs:
+            target = config.get_synology_config().get("base_url")
+        else:
+            target = None
+        if not isinstance(target, str) or not self._validate_url(target):
+            raise self._confirmation_error(name, "Specify an unambiguous nas_name or base_url before approval.")
+        return target.rstrip("/")
+
+    async def _confirm_destructive(
+        self,
+        name: str,
+        arguments: dict,
+        ctx: Optional[ServerRequestContext],
+        params: Optional[CallToolRequestParams],
+        target: str,
+    ) -> str | types.InputRequiredResult:
+        """Return how the call was confirmed, or an input-required result.
+
+        Only a signed round-trip state and an affirmative form response permit
+        execution. Clients without form elicitation fail closed.
+        """
+        if "confirm_token" in arguments:
+            raise self._confirmation_error(name, "confirm_token is no longer supported.")
+        if config.confirm_mode == "off":
+            return "none"
+
+        binding = {"arguments": arguments, "resolved_nas": target}
+        responses = getattr(params, "input_responses", None) if params is not None else None
+        state = getattr(params, "request_state", None) if params is not None else None
+        if responses is not None and state:
+            try:
+                self.confirm.consume(self.confirm.decode_state(state), name, binding)
+            except ConfirmationError as exc:
+                raise ToolFailureError(
+                    {
+                        "success": False,
+                        "error": {
+                            "code": "confirmation_invalid",
+                            "message": str(exc),
+                            "tool": name,
+                        },
+                    }
+                ) from exc
+            if not _answer_approved(responses.get("confirm")):
+                raise ToolFailureError(
+                    {
+                        "success": False,
+                        "error": {
+                            "code": "confirmation_declined",
+                            "message": f"{name} was not approved; nothing was executed.",
+                            "tool": name,
+                        },
+                    }
+                )
+            return "round-trip"
+
+        if config.confirm_mode == "mrtr" and self._supports_confirmation_round_trip(ctx):
+            state = self.confirm.encode_state(self.confirm.issue(name, binding))
+            return types.InputRequiredResult(
+                result_type="input_required",
+                input_requests={
+                    "confirm": types.ElicitRequest(
+                        method="elicitation/create",
+                        params=types.ElicitRequestFormParams(
+                            mode="form",
+                            message=self._confirmation_plan(name, {**arguments, "resolved_nas": target}),
+                            requested_schema={
+                                "type": "object",
+                                "properties": {
+                                    "approve": {
+                                        "type": "boolean",
+                                        "title": "Approve",
+                                        "description": "Run this destructive operation",
+                                        "default": False,
+                                    }
+                                },
+                                "required": ["approve"],
+                            },
+                        ),
+                    )
+                },
+                request_state=state,
+            )
+
+        raise self._confirmation_error(
+            name,
+            f"'{name}' is destructive and requires confirmation, but this client "
+            "cannot answer the inline confirmation request.",
+        )
+
     async def _dispatch_tool(
-        self, name: str, arguments: dict
-    ) -> list[types.TextContent]:
+        self,
+        name: str,
+        arguments: dict,
+        ctx: Optional[ServerRequestContext] = None,
+        params: Optional[CallToolRequestParams] = None,
+    ) -> list[types.TextContent] | types.InputRequiredResult:
         """Dispatch a tool call, raising on failure (caller handles isError)."""
         logger.debug(f"Executing tool: {name}")
         try:
-            _, handler = self._tool_registry[name]
+            tool, handler = self._tool_registry[name]
         except KeyError:
+            self._record_audit(name, arguments, "unknown_tool", Risk.DESTRUCTIVE, None)
             raise ValueError(f"Unknown tool: {name}")
         if name in self._STRICT_ARG_TOOLS:
             refusal = self._reject_undeclared_arguments(name, arguments)
             if refusal:
+                self._record_audit(
+                    name, arguments, "rejected_unknown_argument",
+                    risk_for(tool.annotations, name), None,
+                    error=refusal.get("error", {}).get("message", ""),
+                )
                 raise ToolFailureError(refusal)
-        return await handler(arguments)
+
+        risk = risk_for(tool.annotations, name, arguments)
+        if risk is Risk.DESTRUCTIVE and self.tool_profile != "full":
+            # An additive tool can escalate per call (overwrite=true). The
+            # profile promises no destructive operations, so refuse before any
+            # confirmation instead of letting an approved call through.
+            self._record_audit(name, arguments, "rejected_by_profile", risk, None)
+            raise tool_failure(
+                "destructive_call_refused_by_profile",
+                f"'{name}' with these arguments is destructive, which tool profile "
+                f"'{self.tool_profile}' does not allow",
+            )
+        confirmation = "none"
+        execution_arguments = arguments
+        if risk is Risk.DESTRUCTIVE:
+            try:
+                target = self._confirmation_target(name, arguments)
+                decision = await self._confirm_destructive(name, arguments, ctx, params, target)
+            except ToolFailureError as exc:
+                # A refused confirmation is as interesting as an executed call:
+                # the trail must show that someone was asked and said no, or
+                # that the client could not be asked at all.
+                code = exc.payload.get("error", {}).get("code", "")
+                if isinstance(code, str) and code.startswith("confirmation_"):
+                    self._record_audit(
+                        name, arguments, code, risk, None,
+                        error=exc.payload.get("error", {}).get("message", ""),
+                        extra={"confirmation": code},
+                    )
+                raise
+            if isinstance(decision, types.InputRequiredResult):
+                self._record_audit(
+                    name, arguments, "confirmation_requested", risk, None,
+                    extra={"confirmation": "round-trip"},
+                )
+                return decision
+            confirmation = decision
+            # Handlers resolve base_url explicitly; removing the alias prevents
+            # a name/session change after approval from redirecting execution.
+            execution_arguments = {**arguments, "base_url": target}
+            execution_arguments.pop("nas_name", None)
+            # Fail closed: an unrecorded destructive action must not run.
+            try:
+                await asyncio.to_thread(self.audit.ensure_writable)
+                await asyncio.to_thread(
+                    self.audit.record,
+                    tool=name,
+                    arguments=arguments,
+                    outcome="started",
+                    duration_ms=None,
+                    risk=risk.value,
+                    event="tool_intent",
+                    extra={"confirmation": confirmation, "resolved_nas": target},
+                    required=True,
+                )
+            except AuditUnavailableError as exc:
+                raise tool_failure(
+                    "audit_unavailable",
+                    f"Refused '{name}': the audit trail cannot be written "
+                    f"({exc}). Fix MCP_AUDIT_LOG or set MCP_AUDIT=false "
+                    "to run without a trail.",
+                ) from exc
+
+        started = time.perf_counter()
+        try:
+            if risk is Risk.DESTRUCTIVE and arguments.get("nas_name") and target not in self.sessions:
+                resolved = await asyncio.to_thread(self._get_base_url, arguments)
+                if resolved != target:
+                    raise self._confirmation_error(name, "NAS resolution changed after approval; retry with an explicit target.")
+            result = await handler(execution_arguments)
+        except asyncio.CancelledError:
+            # Work already handed to a thread or to DSM may still take effect.
+            self._record_audit(
+                name, arguments, "cancelled", risk, started,
+                extra={"confirmation": confirmation},
+            )
+            raise
+        except Exception as exc:
+            self._record_audit(
+                name, arguments, "error", risk, started,
+                error=f"{type(exc).__name__}: {exc}",
+                extra={"confirmation": confirmation},
+            )
+            raise
+        failure = self._returned_failure(result)
+        self._record_audit(
+            name, arguments, "error" if failure is not None else "ok", risk, started,
+            error=json.dumps(redact(failure.get("error", failure))) if failure is not None else "",
+            extra={"confirmation": confirmation},
+        )
+        return result
+
+    @staticmethod
+    def _returned_failure(result: object) -> Optional[dict]:
+        """Recognize the structured DSM failures returned by older handlers."""
+        for block in result if isinstance(result, list) else []:
+            text = getattr(block, "text", "")
+            try:
+                payload = json.loads(text)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get("success") is False:
+                return payload
+        return None
+
+    def _record_audit(
+        self,
+        name: str,
+        arguments: dict,
+        outcome: str,
+        risk: Risk,
+        started: Optional[float],
+        *,
+        error: str = "",
+        extra: Optional[dict] = None,
+    ) -> None:
+        """Append one audit line. Never raises: see `AuditLog.record`.
+
+        `started` is the `time.perf_counter()` reading the duration is measured
+        from, or `None` for a refusal decided during validation, where there was
+        nothing to time. Passing `0.0` here used to record the monotonic clock's
+        absolute reading as the duration (issue #158); `None` records an
+        unmeasured duration as null.
+
+        `started` is taken after the confirmation round-trip, so a destructive
+        call's duration covers its execution and not the wait for consent.
+        """
+        self.audit.record(
+            tool=name,
+            arguments=arguments or {},
+            outcome=outcome,
+            duration_ms=(
+                (time.perf_counter() - started) * 1000 if started is not None else None
+            ),
+            risk=risk.value,
+            error=error,
+            extra=extra,
+        )
 
     def _service_instance_dicts(self):
         """Canonical set of per-domain instance caches keyed by base_url.
@@ -949,7 +1162,7 @@ class SynologyMCPServer:
 
         Accepts either:
           - base_url: a full URL like http://10.0.0.51:5000
-          - nas_name: a key from secrets.json like 'nas1', 'nas2'
+          - nas_name: a key from settings.json like 'nas1', 'nas2'
         Falls back to the first connected NAS if neither is provided.
         """
         # Try nas_name first
@@ -1250,14 +1463,14 @@ class SynologyMCPServer:
         return [types.TextContent(type="text", text="\n".join(status_info))]
 
     async def _handle_list_nas(self, arguments: dict) -> list[types.TextContent]:
-        """Handle listing configured NAS units from secrets.json."""
+        """Handle listing configured NAS units from settings.json."""
         nas_list = []
 
         # Get NAS names from config
         nas_names = config.get_nas_names()
 
         if not nas_names:
-            # Fall back to .env if no secrets.json
+            # Fall back to .env if no settings.json
             if config.synology_url:
                 nas_list.append(
                     {
@@ -1269,17 +1482,17 @@ class SynologyMCPServer:
                 )
                 nas_list.append(
                     {
-                        "message": "No multi-NAS configured. Add credentials to ~/.config/synology-mcp/secrets.json for multi-NAS support."
+                        "message": "No multi-NAS configured. Add credentials to settings.json under ~/.config/synology-mcp/ (or $XDG_CONFIG_HOME/synology-mcp/) for multi-NAS support."
                     }
                 )
             else:
                 nas_list.append(
                     {
-                        "message": "No NAS configured. Set up credentials in .env or ~/.config/synology-mcp/secrets.json"
+                        "message": "No NAS configured. Set up credentials in .env or settings.json under ~/.config/synology-mcp/ (or $XDG_CONFIG_HOME/synology-mcp/)"
                     }
                 )
         else:
-            # List each NAS from secrets.json
+            # List each NAS from settings.json
             for nas_name in nas_names:
                 nas_cfg = config.get_synology_config(nas_name)
                 url = nas_cfg.get("base_url", "unknown")
@@ -1303,8 +1516,7 @@ class SynologyMCPServer:
 
     async def _handle_list_shares(self, arguments: dict) -> list[types.TextContent]:
         """Handle listing shares."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
-        filestation = self._get_filestation(base_url)
+        _, filestation = await self._filestation_for(arguments)
 
         shares = await asyncio.to_thread(filestation.list_shares)
 
@@ -1312,43 +1524,39 @@ class SynologyMCPServer:
 
     async def _handle_list_directory(self, arguments: dict) -> list[types.TextContent]:
         """Handle listing directory contents."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
         path = arguments["path"]
 
-        filestation = self._get_filestation(base_url)
+        _, filestation = await self._filestation_for(arguments)
         files = await asyncio.to_thread(filestation.list_directory, path)
 
         return [types.TextContent(type="text", text=json.dumps(files, indent=2))]
 
     async def _handle_get_file_info(self, arguments: dict) -> list[types.TextContent]:
         """Handle getting file information."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
         path = arguments["path"]
 
-        filestation = self._get_filestation(base_url)
+        _, filestation = await self._filestation_for(arguments)
         info = await asyncio.to_thread(filestation.get_file_info, path)
 
         return [types.TextContent(type="text", text=json.dumps(info, indent=2))]
 
     async def _handle_search_files(self, arguments: dict) -> list[types.TextContent]:
         """Handle searching files."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
         path = arguments["path"]
         pattern = arguments["pattern"]
 
-        filestation = self._get_filestation(base_url)
+        _, filestation = await self._filestation_for(arguments)
         results = await asyncio.to_thread(filestation.search_files, path, pattern)
 
         return [types.TextContent(type="text", text=json.dumps(results, indent=2))]
 
     async def _handle_get_file_content(self, arguments: dict) -> list[types.TextContent]:
         """Handle getting file content."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
         path = arguments["path"]
         encoding = arguments.get("encoding", "text")
         max_bytes = arguments.get("max_bytes", SynologyFileStation.DEFAULT_MAX_BYTES)
 
-        filestation = self._get_filestation(base_url)
+        _, filestation = await self._filestation_for(arguments)
         content = await asyncio.to_thread(
             filestation.get_file_content, path, encoding, max_bytes
         )
@@ -1360,11 +1568,11 @@ class SynologyMCPServer:
 
     async def _handle_rename_file(self, arguments: dict) -> list[types.TextContent]:
         """Handle renaming a file or directory."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
-        path = arguments["path"]
         new_name = arguments["new_name"]
 
-        filestation = self._get_filestation(base_url)
+        base_url = await self._base_url_for(arguments)
+        path = self._admit_write_args("rename_file", arguments, base_url)["path"]
+        _, filestation = await self._filestation_for(arguments, base_url)
         result = await asyncio.to_thread(filestation.rename_file, path, new_name)
 
         return [
@@ -1373,12 +1581,13 @@ class SynologyMCPServer:
 
     async def _handle_move_file(self, arguments: dict) -> list[types.TextContent]:
         """Handle moving a file or directory."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
-        source_path = arguments["source_path"]
-        destination_path = arguments["destination_path"]
         overwrite = arguments.get("overwrite", False)  # Default to False if not provided
 
-        filestation = self._get_filestation(base_url)
+        base_url = await self._base_url_for(arguments)
+        admitted = self._admit_write_args("move_file", arguments, base_url)
+        source_path = admitted["source_path"]
+        destination_path = admitted["destination_path"]
+        _, filestation = await self._filestation_for(arguments, base_url)
         result = await asyncio.to_thread(
             filestation.move_file, source_path, destination_path, overwrite
         )
@@ -1387,12 +1596,14 @@ class SynologyMCPServer:
 
     async def _handle_copy_file(self, arguments: dict) -> list[types.TextContent]:
         """Handle a verified, server-side copy of one regular file."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
         source_path = arguments["source_path"]
-        destination_folder = arguments["destination_folder"]
         overwrite = arguments.get("overwrite", False)
 
-        filestation = self._get_filestation(base_url)
+        base_url = await self._base_url_for(arguments)
+        destination_folder = self._admit_write_args(
+            "copy_file", arguments, base_url
+        )["destination_folder"]
+        _, filestation = await self._filestation_for(arguments, base_url)
         result = await asyncio.to_thread(
             filestation.copy_file, source_path, destination_folder, overwrite
         )
@@ -1401,13 +1612,13 @@ class SynologyMCPServer:
 
     async def _handle_create_file(self, arguments: dict) -> list[types.TextContent]:
         """Handle creating a new file with specified content on the Synology NAS."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
-        path = arguments["path"]
         content = arguments.get("content", "")
         overwrite = arguments.get("overwrite", False)
         encoding = arguments.get("encoding", "text")
 
-        filestation = self._get_filestation(base_url)
+        base_url = await self._base_url_for(arguments)
+        path = self._admit_write_args("create_file", arguments, base_url)["path"]
+        _, filestation = await self._filestation_for(arguments, base_url)
         result = await asyncio.to_thread(
             filestation.create_file, path, content, overwrite, encoding
         )
@@ -1418,14 +1629,47 @@ class SynologyMCPServer:
             )
         ]
 
+    async def _handle_upload_file(self, arguments: dict) -> list[types.TextContent]:
+        """Stream one file from the server's upload directory to the NAS."""
+        base_url = await self._base_url_for(arguments)
+        path = self._admit_write_args("upload_file", arguments, base_url)["path"]
+        _, filestation = await self._filestation_for(arguments, base_url)
+
+        cancelled = threading.Event()
+
+        def upload() -> dict:
+            with open_upload_source(config.upload_dir, arguments["source"]) as source:
+                return filestation.upload_file(source, path, cancelled.is_set)
+
+        # A client that gave up waiting may retry while its first call still sends.
+        # Normalized as it will be sent: one name can be spelled in several ways.
+        target = (base_url, filestation._format_path(path))
+        if target in self._uploads:
+            raise ValueError(f"An upload to {path} is already running")
+        self._uploads.add(target)
+        future = self._upload_pool.submit(upload)
+        # Not `finally`: a cancelled call returns before its thread has stopped.
+        future.add_done_callback(lambda _: self._uploads.discard(target))
+        try:
+            result = await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+        return [
+            types.TextContent(type="text", text=f"Upload result: {json.dumps(result, indent=2)}")
+        ]
+
     async def _handle_create_directory(self, arguments: dict) -> list[types.TextContent]:
         """Handle creating a new directory on the Synology NAS."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
-        folder_path = arguments["folder_path"]
         name = arguments["name"]
         force_parent = arguments.get("force_parent", False)
 
-        filestation = self._get_filestation(base_url)
+        base_url = await self._base_url_for(arguments)
+        folder_path = self._admit_write_args(
+            "create_directory", arguments, base_url
+        )["folder_path"]
+        _, filestation = await self._filestation_for(arguments, base_url)
         result = await asyncio.to_thread(
             filestation.create_directory, folder_path, name, force_parent
         )
@@ -1437,15 +1681,88 @@ class SynologyMCPServer:
         ]
 
     async def _handle_delete(self, arguments: dict) -> list[types.TextContent]:
-        """Handle deleting a file or directory on the Synology NAS."""
-        base_url = await asyncio.to_thread(self._get_base_url, arguments)
-        path = arguments["path"]
+        """Delete a file or directory, preferring the share's trash."""
+        try:
+            path = validate_delete_path(arguments["path"])
+        except ValueError as exc:
+            raise tool_failure("invalid_delete_path", str(exc)) from exc
+        base_url = await self._base_url_for(arguments)
+        try:
+            path = ensure_within_roots(
+                path, config.file_station_write_paths_for(base_url)
+            )
+        except PathOutsideRootsError as exc:
+            raise self._write_error("path_outside_roots", exc) from exc
+        _, filestation = await self._filestation_for(arguments, base_url)
+        policy = TrashPolicy(config.trash_mode, config.trash_dir)
+        if policy.mode not in {"auto", "always", "never"}:
+            raise tool_failure(
+                "invalid_trash_policy", "MCP_TRASH must be auto, always, or never"
+            )
+        try:
+            trash_root = trash_root_for(path, policy)
+        except TrashUnavailableError:
+            trash_root = None
+        if trash_root and (path == trash_root or path.startswith(trash_root + "/")):
+            # Falling through to the hard delete would erase every recovery
+            # entry; a purge needs its own explicit operation.
+            raise tool_failure(
+                "trash_root_delete",
+                f"Refused: {path} is inside the trash ({trash_root}). "
+                "Trash purging is not exposed as a delete path.",
+            )
 
-        filestation = self._get_filestation(base_url)
-        result = await asyncio.to_thread(filestation.delete, path)
+        placement: dict = {"soft_delete": False}
+        if policy.enabled:
+            try:
+                placement = await asyncio.to_thread(soft_delete, filestation, path, policy)
+            except TrashUnavailableError as exc:
+                if policy.required:
+                    raise ToolFailureError(
+                        {
+                            "success": False,
+                            "error": {
+                                "code": "trash_unavailable",
+                                "message": (
+                                    f"Refused '{path}': MCP_TRASH=always and the share "
+                                    f"cannot host a trash folder ({exc})."
+                                ),
+                            },
+                        }
+                    ) from exc
+                logger.warning("trash unavailable for %s; deleting permanently: %s", path, exc)
+            except TrashVerificationError as exc:
+                # A move was attempted and cannot be accounted for. Never fall
+                # through to a hard delete: the data may already be in the trash.
+                raise ToolFailureError(
+                    {
+                        "success": False,
+                        "error": {"code": "trash_verification_failed", "message": str(exc)},
+                    }
+                ) from exc
 
+        if not placement.get("soft_delete"):
+            placement = {
+                "soft_delete": False,
+                "delete_result": await asyncio.to_thread(filestation.delete, path),
+            }
+
+        self.audit.record(
+            tool="delete",
+            arguments={"path": path},
+            outcome="soft" if placement.get("soft_delete") else "hard",
+            duration_ms=None,
+            risk=Risk.DESTRUCTIVE.value,
+            event="delete_placement",
+            extra={
+                "trash_path": placement.get("trash_path"),
+                "trash_root": placement.get("trash_root"),
+            },
+        )
         return [
-            types.TextContent(type="text", text=f"Delete result: {json.dumps(result, indent=2)}")
+            types.TextContent(
+                type="text", text=f"Delete result: {json.dumps(placement, indent=2)}"
+            )
         ]
 
     async def _handle_ds_get_info(self, arguments: dict) -> list[types.TextContent]:
@@ -1558,7 +1875,7 @@ class SynologyMCPServer:
         base_url = self._get_base_url(arguments)
         health = self._get_health(base_url)
         result = getattr(health, method_name)()
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_update_call(
         self, arguments: dict, method_name: str
@@ -1566,13 +1883,13 @@ class SynologyMCPServer:
         """Generic handler for read-only update calls."""
         base_url = await self._resolve_base_url(arguments)
         update = self._get_update(base_url)
-        return self._emit(await asyncio.to_thread(getattr(update, method_name)))
+        return self._emit_or_raise(await asyncio.to_thread(getattr(update, method_name)))
 
     async def _handle_security_posture(self, arguments: dict) -> list[types.TextContent]:
         """Read-only security posture."""
         base_url = await self._resolve_base_url(arguments)
         security = self._get_security(base_url)
-        return self._emit(await asyncio.to_thread(security.posture))
+        return self._emit_or_raise(await asyncio.to_thread(security.posture))
 
     async def _handle_terminal_set(self, arguments: dict) -> list[types.TextContent]:
         """Telnet/SSH on or off. Refuses without confirm=true."""
@@ -1580,10 +1897,10 @@ class SynologyMCPServer:
             raise self._refuse_unconfirmed("Changing Telnet/SSH")
         changes = {k: arguments[k] for k in ("enable_telnet", "enable_ssh") if k in arguments}
         if not changes or not all(isinstance(v, bool) for v in changes.values()):
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "Give enable_telnet and/or enable_ssh as booleans."}})
+            raise tool_failure("invalid_argument", "Give enable_telnet and/or enable_ssh as booleans.")
         base_url = await self._resolve_base_url(arguments)
         security = self._get_security(base_url)
-        return self._emit(await asyncio.to_thread(security.set_terminal, **changes))
+        return self._emit_or_raise(await asyncio.to_thread(security.set_terminal, **changes))
 
     async def _handle_autoblock_set(self, arguments: dict) -> list[types.TextContent]:
         """Auto-block settings. Refuses without confirm=true."""
@@ -1591,12 +1908,12 @@ class SynologyMCPServer:
             raise self._refuse_unconfirmed("Changing auto-block")
         changes = {k: arguments[k] for k in ("enable", "attempts", "within_minutes", "expire_days") if k in arguments}
         if not changes:
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "Nothing to change."}})
+            raise tool_failure("invalid_argument", "Nothing to change.")
         if "enable" in changes and not isinstance(changes["enable"], bool):
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "enable must be a boolean."}})
+            raise tool_failure("invalid_argument", "enable must be a boolean.")
         base_url = await self._resolve_base_url(arguments)
         security = self._get_security(base_url)
-        return self._emit(await asyncio.to_thread(security.set_auto_block, **changes))
+        return self._emit_or_raise(await asyncio.to_thread(security.set_auto_block, **changes))
 
     async def _handle_allow_list(self, arguments: dict, method_name: str) -> list[types.TextContent]:
         """Add to or remove from the auto-block allow list. Refuses without confirm=true."""
@@ -1604,26 +1921,26 @@ class SynologyMCPServer:
             raise self._refuse_unconfirmed("Changing the auto-block allow list")
         entries = arguments.get("entries")
         if not isinstance(entries, list) or not entries or not all(isinstance(e, str) and e.strip() for e in entries):
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "entries must be a non-empty list of strings."}})
+            raise tool_failure("invalid_argument", "entries must be a non-empty list of strings.")
         base_url = await self._resolve_base_url(arguments)
         security = self._get_security(base_url)
-        return self._emit(await asyncio.to_thread(getattr(security, method_name), [e.strip() for e in entries]))
+        return self._emit_or_raise(await asyncio.to_thread(getattr(security, method_name), [e.strip() for e in entries]))
 
     async def _handle_https_redirect_set(self, arguments: dict) -> list[types.TextContent]:
         """DSM's HTTP-to-HTTPS redirect. Refuses without confirm=true."""
         if not self._is_confirmed(arguments):
             raise self._refuse_unconfirmed("Changing DSM's HTTPS redirect")
         if not isinstance(arguments.get("enable"), bool):
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "enable must be a boolean."}})
+            raise tool_failure("invalid_argument", "enable must be a boolean.")
         base_url = await self._resolve_base_url(arguments)
         security = self._get_security(base_url)
-        return self._emit(await asyncio.to_thread(security.set_https_redirect, arguments["enable"]))
+        return self._emit_or_raise(await asyncio.to_thread(security.set_https_redirect, arguments["enable"]))
 
     async def _handle_task_list(self, arguments: dict) -> list[types.TextContent]:
         """Read-only list of Task Scheduler tasks."""
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
-        return self._emit(await asyncio.to_thread(tasks.list_tasks, arguments.get("name")))
+        return self._emit_or_raise(await asyncio.to_thread(tasks.list_tasks, arguments.get("name")))
 
     @staticmethod
     def _task_target(arguments: dict) -> tuple:
@@ -1648,7 +1965,7 @@ class SynologyMCPServer:
             raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "owner must be a DSM user name."}})
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
-        return self._emit(await asyncio.to_thread(
+        return self._emit_or_raise(await asyncio.to_thread(
             tasks.set_script_task,
             name,
             arguments.get("script"),
@@ -1671,7 +1988,7 @@ class SynologyMCPServer:
             raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "wait_seconds must be a non-negative integer."}})
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
-        return self._emit(await asyncio.to_thread(tasks.run_task, name, task_id, wait))
+        return self._emit_or_raise(await asyncio.to_thread(tasks.run_task, name, task_id, wait))
 
     async def _handle_task_result(self, arguments: dict) -> list[types.TextContent]:
         """Read-only: a task's latest (or named) run and its output."""
@@ -1681,7 +1998,7 @@ class SynologyMCPServer:
             raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "result_id must be an integer."}})
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
-        return self._emit(await asyncio.to_thread(tasks.task_result, name, task_id, result_id))
+        return self._emit_or_raise(await asyncio.to_thread(tasks.task_result, name, task_id, result_id))
 
     async def _handle_task_delete(self, arguments: dict) -> list[types.TextContent]:
         """Delete a task. Refuses without confirm=true."""
@@ -1690,7 +2007,7 @@ class SynologyMCPServer:
         name, task_id = self._task_target(arguments)
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
-        return self._emit(await asyncio.to_thread(tasks.delete_task, name, task_id))
+        return self._emit_or_raise(await asyncio.to_thread(tasks.delete_task, name, task_id))
 
     async def _handle_task_output_set(self, arguments: dict) -> list[types.TextContent]:
         """Task Scheduler's 'Save output results'. Refuses without confirm=true."""
@@ -1703,7 +2020,7 @@ class SynologyMCPServer:
             raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "output_path must be a string."}})
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
-        return self._emit(await asyncio.to_thread(tasks.set_output_saving, arguments["enable"], path))
+        return self._emit_or_raise(await asyncio.to_thread(tasks.set_output_saving, arguments["enable"], path))
 
     async def _handle_dsm_update_download(self, arguments: dict) -> list[types.TextContent]:
         """Start the DSM update download. Refuses without confirm=true."""
@@ -1711,7 +2028,7 @@ class SynologyMCPServer:
             raise self._refuse_unconfirmed("Downloading the DSM update")
         base_url = await self._resolve_base_url(arguments)
         update = self._get_update(base_url)
-        return self._emit(await asyncio.to_thread(update.dsm_update_download))
+        return self._emit_or_raise(await asyncio.to_thread(update.dsm_update_download))
 
     async def _handle_dsm_update_install(self, arguments: dict) -> list[types.TextContent]:
         """Pre-check, and with confirm=true install, the downloaded DSM update.
@@ -1741,8 +2058,8 @@ class SynologyMCPServer:
                         + " and ".join(needed)
                         + " to install."
                     )
-            return self._emit(result)
-        return self._emit(
+            return self._emit_or_raise(result)
+        return self._emit_or_raise(
             await asyncio.to_thread(
                 update.dsm_update_install,
                 accept_warnings=arguments.get("accept_warnings") is True,
@@ -1756,7 +2073,7 @@ class SynologyMCPServer:
         disk_id = arguments["disk_id"]
         health = self._get_health(base_url)
         result = health.disk_smart_info(disk_id)
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _resolve_base_url(self, arguments: dict) -> str:
         """Resolve the target NAS without ever logging in on the event loop.
@@ -1802,7 +2119,7 @@ class SynologyMCPServer:
                     return self._get_base_url(arguments, allow_login=False)
                 except Exception:
                     pass
-                base_url = await asyncio.to_thread(self._get_base_url, arguments)
+                base_url = await self._base_url_for(arguments)
                 resolved = True
                 return base_url
         finally:
@@ -1826,7 +2143,7 @@ class SynologyMCPServer:
         """Generic handler for no-argument SAN Manager calls."""
         base_url = await self._resolve_base_url(arguments)
         iscsi = self._get_iscsi(base_url)
-        return self._emit(await asyncio.to_thread(getattr(iscsi, method_name)))
+        return self._emit_or_raise(await asyncio.to_thread(getattr(iscsi, method_name)))
 
     @staticmethod
     def _is_confirmed(arguments: dict) -> bool:
@@ -1863,7 +2180,7 @@ class SynologyMCPServer:
         )
 
     @staticmethod
-    def _emit(result: dict) -> list[types.TextContent]:
+    def _emit_or_raise(result: dict) -> list[types.TextContent]:
         """Render a tool result, raising when the operation did not succeed.
 
         The structured body is kept either way; raising is only how the MCP
@@ -1881,7 +2198,7 @@ class SynologyMCPServer:
         base_url = await self._resolve_base_url(arguments)
         name = arguments["name"]
         iscsi = self._get_iscsi(base_url)
-        return self._emit(await asyncio.to_thread(iscsi.lun_get, name))
+        return self._emit_or_raise(await asyncio.to_thread(iscsi.lun_get, name))
 
     async def _handle_lun_create(self, arguments: dict) -> list[types.TextContent]:
         """Handle creating an iSCSI LUN."""
@@ -1895,7 +2212,7 @@ class SynologyMCPServer:
             lun_type=arguments.get("type", "thin"),
             description=arguments.get("description"),
         )
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_lun_delete(self, arguments: dict) -> list[types.TextContent]:
         """Handle deleting an iSCSI LUN. Refuses without confirm=true."""
@@ -1903,13 +2220,13 @@ class SynologyMCPServer:
             raise self._refuse_unconfirmed(f"Deleting LUN {arguments.get('uuid')!r}")
         base_url = await self._resolve_base_url(arguments)
         iscsi = self._get_iscsi(base_url)
-        return self._emit(await asyncio.to_thread(iscsi.lun_delete, arguments["uuid"]))
+        return self._emit_or_raise(await asyncio.to_thread(iscsi.lun_delete, arguments["uuid"]))
 
     async def _handle_target_get(self, arguments: dict) -> list[types.TextContent]:
         """Handle getting a single iSCSI target."""
         base_url = await self._resolve_base_url(arguments)
         iscsi = self._get_iscsi(base_url)
-        return self._emit(
+        return self._emit_or_raise(
             await asyncio.to_thread(iscsi.target_get, arguments["target_id"])
         )
 
@@ -1932,7 +2249,7 @@ class SynologyMCPServer:
             chap_password=arguments.get("chap_password"),
             max_sessions=arguments.get("max_sessions", 0),
         )
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_target_delete(self, arguments: dict) -> list[types.TextContent]:
         """Handle deleting an iSCSI target. Refuses without confirm=true."""
@@ -1940,7 +2257,7 @@ class SynologyMCPServer:
             raise self._refuse_unconfirmed(f"Deleting target {arguments.get('target_id')!r}")
         base_url = await self._resolve_base_url(arguments)
         iscsi = self._get_iscsi(base_url)
-        return self._emit(
+        return self._emit_or_raise(
             await asyncio.to_thread(iscsi.target_delete, arguments["target_id"])
         )
 
@@ -1983,9 +2300,7 @@ class SynologyMCPServer:
         try:
             lun_uuids = _uuid_list(arguments["lun_uuids"], "lun_uuids")
         except ValueError as exc:
-            raise ToolFailureError(
-                {"success": False, "error": {"code": "invalid_argument", "message": str(exc)}}
-            )
+            raise tool_failure("invalid_argument", str(exc))
         if not lun_uuids:
             # all([]) is True, so this would otherwise touch the NAS not at all
             # and report success.
@@ -2014,7 +2329,7 @@ class SynologyMCPServer:
         }
         # A partial failure keeps every per-LUN result AND sets isError, so a
         # caller reading the protocol flag and one parsing the body agree.
-        return self._emit(payload)
+        return self._emit_or_raise(payload)
 
     async def _handle_system_log(self, arguments: dict) -> list[types.TextContent]:
         """Handle getting system log entries."""
@@ -2023,7 +2338,7 @@ class SynologyMCPServer:
         limit = arguments.get("limit", 50)
         health = self._get_health(base_url)
         result = health.system_log(offset=offset, limit=limit)
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     # ------------------------------------------------------------------
     # NFS management handlers
@@ -2034,7 +2349,7 @@ class SynologyMCPServer:
         base_url = self._get_base_url(arguments)
         nfs = self._get_nfs(base_url)
         result = getattr(nfs, method_name)()
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_nfs_enable(self, arguments: dict) -> list[types.TextContent]:
         """Handle enabling/disabling NFS service."""
@@ -2043,7 +2358,7 @@ class SynologyMCPServer:
         nfs_v4 = arguments.get("nfs_v4", False)
         nfs = self._get_nfs(base_url)
         result = nfs.nfs_enable(enable=enable, nfs_v4=nfs_v4)
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_nfs_set_permission(self, arguments: dict) -> list[types.TextContent]:
         """Handle setting NFS permissions on a share."""
@@ -2057,7 +2372,7 @@ class SynologyMCPServer:
             squash=arguments.get("squash", "root_squash"),
             security=arguments.get("security", "sys"),
         )
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_create_share(self, arguments: dict) -> list[types.TextContent]:
         """Handle creating a new shared folder."""
@@ -2070,7 +2385,7 @@ class SynologyMCPServer:
             enable_recycle_bin=arguments.get("enable_recycle_bin", True),
             recycle_bin_admin_only=arguments.get("recycle_bin_admin_only", True),
         )
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     # ------------------------------------------------------------------
     # Login Portal reverse proxy handlers
@@ -2089,13 +2404,13 @@ class SynologyMCPServer:
         """Generic handler for no-argument reverse proxy reads."""
         base_url = await self._resolve_base_url(arguments)
         proxy = self._get_reverse_proxy(base_url)
-        return self._emit(await asyncio.to_thread(getattr(proxy, method_name)))
+        return self._emit_or_raise(await asyncio.to_thread(getattr(proxy, method_name)))
 
     async def _handle_reverse_proxy_get(self, arguments: dict) -> list[types.TextContent]:
         """Handle getting one reverse proxy entry."""
         base_url = await self._resolve_base_url(arguments)
         proxy = self._get_reverse_proxy(base_url)
-        return self._emit(
+        return self._emit_or_raise(
             await asyncio.to_thread(proxy.get_entry, arguments["uuid_or_description"])
         )
 
@@ -2104,14 +2419,14 @@ class SynologyMCPServer:
         base_url = await self._resolve_base_url(arguments)
         proxy = self._get_reverse_proxy(base_url)
         fields = {k: arguments[k] for k in self._REVERSE_PROXY_FIELDS if k in arguments}
-        return self._emit(await asyncio.to_thread(proxy.create_entry, **fields))
+        return self._emit_or_raise(await asyncio.to_thread(proxy.create_entry, **fields))
 
     async def _handle_reverse_proxy_update(self, arguments: dict) -> list[types.TextContent]:
         """Handle changing fields of a reverse proxy entry."""
         base_url = await self._resolve_base_url(arguments)
         proxy = self._get_reverse_proxy(base_url)
         fields = {k: arguments[k] for k in self._REVERSE_PROXY_FIELDS if k in arguments}
-        return self._emit(
+        return self._emit_or_raise(
             await asyncio.to_thread(proxy.update_entry, arguments["uuid"], **fields)
         )
 
@@ -2123,7 +2438,7 @@ class SynologyMCPServer:
             )
         base_url = await self._resolve_base_url(arguments)
         proxy = self._get_reverse_proxy(base_url)
-        return self._emit(await asyncio.to_thread(proxy.delete_entry, arguments["uuid"]))
+        return self._emit_or_raise(await asyncio.to_thread(proxy.delete_entry, arguments["uuid"]))
 
     # ------------------------------------------------------------------
     # Container Manager handlers
@@ -2269,7 +2584,7 @@ class SynologyMCPServer:
         else:
             raise ValueError(f"Unknown container method: {method_name}")
 
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     # ------------------------------------------------------------------
     # User management handlers
@@ -2282,13 +2597,13 @@ class SynologyMCPServer:
         base_url = self._get_base_url(arguments)
         usermgr = self._get_usermgr(base_url)
         result = getattr(usermgr, method_name)()
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_get_user(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
         usermgr = self._get_usermgr(base_url)
         result = usermgr.get_user(arguments["name"])
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_create_user(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
@@ -2301,7 +2616,7 @@ class SynologyMCPServer:
             cannot_chg_passwd=arguments.get("cannot_chg_passwd", False),
             passwd_never_expire=arguments.get("passwd_never_expire", True),
         )
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_set_user(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
@@ -2314,19 +2629,19 @@ class SynologyMCPServer:
             email=arguments.get("email"),
             expired=arguments.get("expired"),
         )
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_delete_user(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
         usermgr = self._get_usermgr(base_url)
         result = usermgr.delete_user(arguments["name"])
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_list_group_members(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
         usermgr = self._get_usermgr(base_url)
         result = usermgr.list_group_members(arguments["group"])
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_add_to_group(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
@@ -2336,7 +2651,7 @@ class SynologyMCPServer:
         result = await asyncio.to_thread(
             usermgr.add_user_to_group, arguments["username"], arguments["groups"]
         )
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_remove_from_group(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
@@ -2344,19 +2659,19 @@ class SynologyMCPServer:
         result = await asyncio.to_thread(
             usermgr.remove_user_from_group, arguments["username"], arguments["groups"]
         )
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_get_permissions(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
         usermgr = self._get_usermgr(base_url)
         result = usermgr.get_user_permissions(arguments["name"])
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _handle_usermgr_set_permissions(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
         usermgr = self._get_usermgr(base_url)
         result = usermgr.set_user_permissions(arguments["name"], arguments["permissions"])
-        return self._emit(result)
+        return self._emit_or_raise(result)
 
     async def _run_stdio(self):
         """Serve the MCP protocol over stdio until the client disconnects."""

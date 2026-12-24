@@ -102,6 +102,8 @@ docker-compose up -d
 docker-compose up -d --build
 ```
 
+Instead of building locally, you can pull the published image and use it in `docker-compose.yml` exactly as described for the HTTP compose file in [Pre-built image](#pre-built-image) below — replace `build: .` with `image: ghcr.io/atom2ueki/mcp-server-synology:latest` (or a pinned `X.Y.Z`).
+
 ### 4️⃣ Alternative: Local Python
 
 ```bash
@@ -252,6 +254,18 @@ docker logs -f synology-mcp-http
 
 You should see the server log `Starting Streamable HTTP MCP server on http://0.0.0.0:8765/mcp` and the auto-login succeed. uvicorn's own `Uvicorn running on …` banner is *not* printed at the compose file's defaults — it is INFO on the `uvicorn.error` logger, which the server pins to `warning` unless `DEBUG=true`.
 
+#### Pre-built image
+
+Instead of building locally, you can pull the image published to GitHub Container Registry on every release (`linux/amd64` and `linux/arm64`, so it also runs on ARM-based NAS models):
+
+```bash
+docker pull ghcr.io/atom2ueki/mcp-server-synology:latest   # or pin a release tag, e.g. :X.Y.Z
+```
+
+Tags: `X.Y.Z` and `X.Y` per stable release, `latest` for the newest stable release (pre-releases only get their own version tag, never `latest`), and `edge` for manual builds from a branch. `1.9.0` is the first release with an image; earlier tags (up to `1.8.0`) have none, so build locally (above) or use `edge` for a manual build. To use it with `docker-compose.http.yml`, replace `build: .` with `image: ghcr.io/atom2ueki/mcp-server-synology:latest` (or a pinned `X.Y.Z`). Like the locally built image, it contains no credentials; pass them at run time as described above.
+
+GHCR creates the package as **private** on first publish; the maintainer makes it public once (Packages → mcp-server-synology → Package settings → Change visibility). Until then, `docker pull` fails anonymously — you can still pull after `docker login ghcr.io` with a GitHub token that has `read:packages`.
+
 ### Reverse proxy
 
 Most MCP clients require HTTPS, so the HTTP endpoint must be fronted by a TLS-terminating reverse proxy. For DSM users, the built-in **Login Portal → Reverse Proxy** does the job:
@@ -348,6 +362,126 @@ docker-compose up
 🌟 Supports BOTH Xiaozhi and Claude/Cursor simultaneously!
 ```
 
+## 🧾 Audit Trail and Tool Annotations
+
+Every tool call appends a JSON result record to `logs/audit.jsonl` — the tool, its risk class, the path it acted on, redacted arguments, the outcome and the duration. It is deliberately independent of DSM: reading Log Center needs an admin account, and the MCP account is not one (`SYNO.Core.SyslogClient.Log` returns error 105).
+
+```json
+{"ts":"2026-10-23T01:25:36.412+00:00","event":"tool_call","run":"9f3c1a2b8d4e","pid":7,
+ "tool":"delete","risk":"destructive","target":"/media/library/Movies/Old/Movie.mkv",
+ "args":{"path":"/media/library/Movies/Old/Movie.mkv"},"outcome":"ok","duration_ms":41}
+```
+
+- **Fail closed for destructive calls.** Before a tool classified `destructive` runs, the server persists and flushes a `tool_intent` record. If it cannot, the call is refused with `audit_unavailable` — an unrecorded destructive action is not allowed to happen. Set `MCP_AUDIT=false` only if you deliberately want no trail (and no such protection).
+- **`duration_ms` is a measurement or `null`.** Records that are not timed calls carry `null`: the `tool_intent` marker, `delete_placement`, the refusals decided during validation (`unknown_tool`, `rejected_unknown_argument`, `rejected_by_profile`, the `confirmation_*` refusals), and `confirmation_requested`, which asks the client for consent rather than refusing. The `_record_audit` paths among those used to record the monotonic clock's absolute reading — a `duration_ms` of ~1.1e9 on a machine with 12.8 days of uptime — while the two direct writes used `0`, which reads as "took no time". The `ok`/`error` record of a completed call still reports a measured duration.
+- **Best effort after the fact.** If the append fails after an action already ran, the loss is reported on stderr and the tool result is unchanged.
+- **Secrets are masked by key name** (`password`, `passwd`, `token`, `api_key`, `session`, `sid`, `chap_password`, …); long values such as file bodies are truncated to 512 characters.
+- **Rotation** is size-based: `audit.jsonl` → `.1` … `.5` by default.
+
+Tools also carry **MCP annotations** (`readOnlyHint`, `destructiveHint`), declared on each tool's `ToolSpec` in `src/tools/` next to its description, JSON schema and handler. A spec cannot be constructed without a classification, so no tool can ship unannotated. They let a client with approval UI prompt on the calls that matter, but they are **hints**: a client may ignore them. The server separately derives its own tier from the same declared annotations with `tool_policy.risk_for` — including the `overwrite`/`password` escalations — and enforces the confirmation gate and audit preflight with that tier.
+
+### Destructive calls need confirmation
+
+A destructive call, including `create_file`, `copy_file`, or `move_file` with `overwrite: true`, first returns an MCP `2026-07-28` `InputRequiredResult` with a confirmation form and HMAC-signed `requestState`. The client collects consent and retries the exact call. State has a fresh nonce, expires, is consumed atomically once, and is invalidated by a server restart.
+
+Clients without this protocol and form capability receive `confirmation_required`; there is no model-callable token issuer or legacy approval fallback. `MCP_CONFIRM=off` explicitly disables the gate. Audit records carry `confirmation: round-trip | none`. The client's UI is responsible for human consent: a server cannot distinguish an actual human response from a client that automatically accepts forms.
+
+```json
+{"event":"tool_call","tool":"delete","risk":"destructive",
+ "target":"/media/library/a.mkv","outcome":"ok","confirmation":"round-trip"}
+```
+
+### Confining File Station writes
+
+`MCP_FILESTATION_WRITE_PATHS` confines writes to chosen subtrees, and a NAS entry overrides it per device:
+
+```bash
+MCP_FILESTATION_WRITE_PATHS=/volume1/media,/volume1/backups
+```
+
+```json
+{
+  "synology": {
+    "nas1": {
+      "host": "192.168.1.10",
+      "filestation_write_paths": ["/volume1/docker/app/config"]
+    }
+  }
+}
+```
+
+It applies to `create_directory`, `create_file`, `upload_file`, `copy_file`, `move_file`, `rename_file` and `delete`; with file copies only the destination is checked, while a move checks both ends because removing the source is a write too. A structurally valid path outside the list fails with `path_outside_roots` before any NAS call. Roots are canonicalized at startup and a malformed entry aborts startup rather than silently widening access; leaving the setting empty keeps today's behaviour. Independently of the list, a write whose target is a share, volume or filesystem root is always refused.
+
+### Least privilege: tool profiles
+
+`MCP_TOOL_PROFILE` decides which tools exist at all: `full` (default), `no_destructive` (read-only + additive only) or `read_only`. Dispatch applies the profile a second time: a listed additive tool that a call's arguments make destructive is refused before confirmation. No shipped tool has that shape today — every tool `risk_for` can escalate is withheld at registration — so this guards future tools rather than changing any current one. Filtering happens at registration, so a withheld tool is not listed and cannot be called — stronger than a client-side deny list, and useful when an agent should monitor a NAS without changing it. The startup log names the profile and the number of withheld tools, split by which filter withheld them (`MCP_TOOL_PROFILE` or `MCP_DISABLED_TOOL_DOMAINS`), so `full` with a domain disabled does not read as a contradiction. Session tools (`synology_login`/`synology_logout`) stay available in every profile: they change no NAS data and are the only way to read anything when auto-login is off.
+
+**`MCP_DISABLED_TOOL_DOMAINS`** drops whole domains of tools from the catalog, for a deployment that manages part of the NAS another way and does not want the client able to reach it at all. Values are `tools/<domain>.py` module names, comma-separated:
+
+```bash
+MCP_DISABLED_TOOL_DOMAINS=container,nfs
+```
+
+| Domain | Tools | Covers |
+|---|---|---|
+| `session` | 4 | `synology_status`, `synology_list_nas`, `synology_login`, `synology_logout` |
+| `file_station` | 12 | File Station: files, folders, uploads, links (`upload_file` only with `MCP_UPLOAD_DIR`) |
+| `download_station` | 8 | Download Station tasks |
+| `health` | 13 | system health, storage, DSM/package status, **`synology_lun_list`/`synology_lun_get`** |
+| `update_security` | 9 | DSM update and hardening settings |
+| `iscsi` | 8 | LUN create/delete, and targets |
+| `container` | 34 | Container Manager: containers, projects, images, registries |
+| `nfs` | 4 | NFS exports |
+| `shares` | 1 | shared folders |
+| `reverse_proxy` | 6 | Login Portal reverse proxy |
+| `users` | 11 | users and groups |
+
+Withheld means absent from `tools/list` and uncallable, same as a profile. The two filters compose: a tool must pass both. An unknown domain name aborts startup rather than silently filtering nothing, so a typo cannot leave the domain exposed.
+
+Two cautions. Disabling `session` also removes `synology_login`/`synology_logout`. Those are registered whenever auto-login is off **or** no credentials are stored, so the breakage is broader than it looks: a default `AUTO_LOGIN` deployment with no stored credentials is fully bricked too. Leave `session` out unless you know you want that. And disabling a domain is not a safety measure against a destructive tool in it — that is what the profiles and the confirmation gate are for.
+
+The case this exists for is a NAS where part of the stack is managed elsewhere and the Container Manager tools are an expensive, disruptive reach into it — see the note below.
+
+Container details are sanitized regardless of profile: `synology_container_get` keeps environment variable **names** (`env_keys`) and drops their values, because DSM returns database passwords and tokens in `Config.Env` and `profile.env_variables`.
+
+#### Container Manager inventory is not a cheap read
+
+`synology_container_health_summary`, `synology_container_disk_usage` and the image-prune inventory each ask DSM for its **whole** container list (`SYNO.Docker.Container` `list`, unbounded). On a large installation that is expensive and DSM-side: against ~90 containers a report observed DSM regenerating Container Manager profiles — including for containers created outside Container Manager — for 77 seconds and continuing after the 60-second client timeout, alongside DNS timeouts on the NAS.
+
+Three things follow.
+
+- These tools are classified read-only and are reachable even under `MCP_TOOL_PROFILE=read_only`. Their cost does not show in their risk tier.
+- The container client has a 60-second timeout and normally reissues a request once after a session-lifecycle error (106/107/119). The container and image inventories — `synology_container_list`, `synology_container_image_list`, `synology_container_health_summary`, `synology_container_disk_usage`, the image-prune inventory, and `synology_container_image_delete` via its image lookup — opt out of that **reissue** only. A relogin is still attempted, so on a healthy connection the caller gets the failure back with a live session; if the relogin itself fails — an unreachable NAS, the case in the report above — the SID stays expired and the failure is returned as-is. The small lookup lists (`list_projects`, `list_networks`, `list_registries`) keep the retry.
+- If you manage containers another way (Portainer, compose on the host), disable the domain rather than relying on the model not to call it:
+
+```bash
+MCP_DISABLED_TOOL_DOMAINS=container
+```
+
+We have not established that a bounded or paginated request avoids the regeneration, so this is a warning about observed DSM behaviour rather than a fix for it. Prefer `synology_container_get` for one container over an inventory call.
+
+### Deletes go to a trash folder when the share can host one
+
+`delete` moves the target into `<share>/#trash/<date>/` first — a same-share move, so no extra space — and only unlinks when the share cannot host a trash folder. Nothing is assumed about the layout: `MCP_TRASH=auto` probes, falls back to a normal delete if the folder cannot be created, and records the placement (`event: "delete_placement"`, `outcome: soft|hard`) in the audit trail. `always` refuses instead of falling back; `never` deletes directly. The result reports `soft_delete`, `trash_path`, `trash_root`, and `original_path`. Use the recorded paths to restore; the trash layout does not mirror the source tree.
+
+If the MCP account cannot write the share root, point the trash inside the library with an absolute template: `MCP_TRASH_DIR=/media/library/.trash/{share}`.
+
+This is **not** DSM's Recycle Bin and does not require it to be enabled. Share roots and ambiguous traversal paths are always refused. Once a move has been attempted, any failure stops deletion; it never triggers a hard-delete retry. Name collisions use a unique subdirectory, preserving previous trash entries. Trash must stay in the source share. There is no automatic purge or retention schedule; remove retained items only through an explicitly approved operation.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `MCP_AUDIT` | `true` | `false` disables the trail and the destructive pre-flight |
+| `MCP_AUDIT_LOG` | `logs/audit.jsonl` | Trail path (`./logs` is mounted in Docker) |
+| `MCP_AUDIT_MAX_BYTES` | `10485760` | Rotate at this size (`0` disables rotation) |
+| `MCP_AUDIT_KEEP` | `5` | Rotated files to keep |
+| `MCP_CONFIRM` | `mrtr` | `mrtr` or `off` |
+| `MCP_CONFIRM_TTL_SECONDS` | `300` | Confirmation state lifetime |
+| `MCP_CONFIRM_SECRET` | — | HMAC key; otherwise generated once at `logs/.confirm-secret` |
+| `MCP_TRASH` | `auto` | `auto`, `always`, or `never` |
+| `MCP_TRASH_DIR` | `#trash` | Folder under the share, or an absolute `{share}` template |
+
+The same settings can live in `settings.json` under `server.audit` (`enabled`, `path`, `max_bytes`, `keep`), `server.confirm` (`mode`, `ttl_seconds`) and `server.trash` (`mode`, `dir`).
+
 ## 🛠️ Available MCP Tools
 
 ### 🔐 Authentication
@@ -374,6 +508,9 @@ docker-compose up
   - `content` (optional): File content (default: empty string)
   - `overwrite` (optional): Overwrite existing files (default: false)
   - `encoding` (optional): `text` (default) or strict `base64`; decoded content is limited to 8 MiB
+- **`upload_file`** - Upload a file of any size from the server's own disk *(only with `MCP_UPLOAD_DIR`)*
+  - `source` (required): File path relative to the upload directory
+  - `path` (required): Full destination file path; missing parent folders are created
 - **`create_directory`** - Create new directories
   - `folder_path` (required): Parent directory path starting with `/`
   - `name` (required): New directory name
@@ -391,6 +528,32 @@ docker-compose up
   - `source_path` (required): Source file path
   - `destination_folder` (required): Existing destination directory; the filename is preserved
   - `overwrite` (optional): Overwrite an existing same-named file (default: false)
+
+#### Large uploads
+
+`create_file` carries its content through the model, hence its 8 MiB limit. For anything
+larger, set `MCP_UPLOAD_DIR` to an absolute directory the server can read, and
+`upload_file` streams files from there to the NAS. With Docker, mount it read-only:
+
+```yaml
+    environment:
+      - MCP_UPLOAD_DIR=/uploads
+    volumes:
+      - /srv/uploads:/uploads:ro
+```
+
+It never replaces a file: an existing destination is an error, and there is no overwrite
+option. It checks the byte count on the NAS afterwards and never deletes the source. If an
+upload fails that check, the bad file stays on the NAS for you to inspect. An upload stops
+if the source changes meanwhile, but a paused download looks like a finished file, so only
+put complete files there. File names with double quotes, backslashes or control characters
+are refused. There is no limit on the total size: use a DSM quota if that matters. Symlinks and
+`..` are refused in `source`, so whoever fills the directory cannot make the server upload
+its own files, such as `settings.json`. Hard links cannot be told apart from ordinary
+files, so make sure whoever fills the directory cannot link to other files the server can
+read: a separate filesystem, or a container that sees only this directory. Mounting it
+read-only into the server does not prevent that. Every client of the server can upload anything in
+the directory, so mount a dedicated one. Not available on Windows outside Docker.
 
 `copy_file` verifies the destination path and byte count. It is not a consistent
 backup method for a live SQLite database; use SQLite's online backup mechanism
@@ -586,18 +749,42 @@ misspelled `type` would silently take the default.
 - **`synology_reverse_proxy_delete`** - **DESTRUCTIVE.** Delete an entry *(requires `confirm=true`)*
 - Every write makes DSM rebuild and reload its nginx configuration, which can take a minute on small NAS models. A write that times out is reported with `outcome_unknown: true` — list before retrying.
 
-## 🧠 Claude Code / Claude.ai Skill
+## 🧠 Agent usage
 
-For Claude Code, Claude Desktop, and claude.ai users, this repo ships an Anthropic Agent Skill that teaches Claude how to use the MCP tools effectively — picking the right tool, targeting the right NAS in multi-NAS setups, preferring aggregate health checks over fan-out calls, and using correct path conventions.
+The MCP is designed to be driven by an agent. These rules keep tool use predictable.
 
-The skill lives at [`skills/synology-nas/`](skills/synology-nas/) and uses progressive disclosure across eight domains (auth, files, downloads, health, containers, shares/NFS, user management, updates & security) plus a reverse-proxy reference.
+### Target and auth
 
-**Install:**
+- Start with `synology_list_nas` and `synology_status` when the NAS or the session is unclear. With one NAS configured, omit `nas_name` on later calls only once a session exists; with `AUTO_LOGIN=false`, the first call must pass a listed `nas_name` (which starts the lazy login) or call `synology_login`.
+- Auto-login is on by default (`AUTO_LOGIN=true`). Don't call `synology_login` before every request — it is registered only when auto-login is off, or on with no stored credentials (then it is the way to log in from the tool's arguments). If a tool returns an auth error, check `synology_status` first. With stored credentials, fix them or the 2FA material and restart so auto-login can run; with none stored, call `synology_login`.
+- Multiple NAS units: pass `nas_name` (preferred) or `base_url`, never both. Ask which NAS when the request is ambiguous.
 
-- **Claude Code**: copy or symlink the folder into `~/.claude/skills/synology-nas/`
-- **Claude.ai / Claude Desktop**: upload the `synology-nas/` folder via the Skills settings page
+### Pick the aggregate tool
 
-The skill is purely additive — it works alongside the MCP and only triggers on Synology/NAS-related prompts.
+- "How is the NAS doing?" → `synology_health_summary` once, not `synology_system_info` + `synology_utilization` + `synology_disk_health` + `synology_volume_status`.
+- `synology_health_summary` omits any section whose sub-call failed and still reports `success: true`. Check for the expected keys (`system`, `utilization`, `disks`, `volumes`, `storage_pools`, `network`, `ups`) and call the matching individual tool for a missing one.
+- Use the individual tools for one specific reading.
+
+### Paths and shares
+
+- Paths are absolute and start with `/`; user data lives under `/volume1/` (or the next volume).
+- A share is a top-level mount (`synology_create_share`); a folder inside it is `create_directory`. List the parent before using a path you did not get from a listing.
+
+### Destructive operations
+
+- Destructive tools require the MCP 2026-07-28 confirmation round trip (`MCP_CONFIRM=mrtr`, default). A client that cannot confirm receives `confirmation_required`; stop rather than retrying without confirmation.
+- `delete` moves the target into a dated folder under the configured trash directory (`#trash` unless `MCP_TRASH_DIR` says otherwise) when the trash policy allows it, and reports `soft_delete` / `trash_path`; use the returned `trash_path` to recover. `MCP_TRASH=never` skips the trash; `always` refuses with `trash_unavailable` if the trash cannot be used; under the default `auto` any trash-unavailable condition, including a failed read of the target, falls back to a permanent delete (`soft_delete: false`, no `trash_path`). Trash is independent of the DSM Recycle Bin — check `soft_delete` before promising recovery.
+- Read before deleting: `get_file_info` for a path, `ds_list_tasks` for download IDs, `synology_get_user` for accounts, `synology_reverse_proxy_get` for proxy entries, and the matching `*_get` tool before `synology_container_delete`, `synology_container_project_delete`, `synology_container_image_delete`, or `synology_container_network_delete`. These tools have no undo.
+- Mounted NAS paths: `diskutil unmount` first, then remove only the empty mount directory with `rmdir`.
+
+### Container Manager
+
+- GHCR: confirm in `synology_container_registry_list` that GitHub Container Registry is the active (`using`) registry — an unqualified `owner/image` resolves against whichever registry is active, so it can silently pull a same-named Docker Hub image; on `2202` switch the registry in DSM. With GHCR active, try `owner/image` first and `ghcr.io/owner/image` second, then confirm with `synology_container_image_list`.
+- Runtime DNS restart loops with `Temporary failure in name resolution`: for a single-port app that no other service reaches by name and whose port is free on the host, use `network_mode: host` and drop `ports:`. The app then listens directly on the host, so the `ports:` mapping no longer applies — check the app's bind address and port, because clients may need a different port and service-name resolution and port isolation are lost. Do not reach for `dns:` first.
+
+### Recovery runbook
+
+[`skills/synology-recovery/`](skills/synology-recovery/) is the companion runbook for **restoring files from Btrfs share snapshots** after an accidental delete, a failed bulk operation, or a runaway script. It covers inventory, diffing a snapshot against the live share, missing-only reflink restore that shares existing data blocks, verification, and the stale-mount trap that makes a damaged share look emptier than it is. Snapshot access needs an admin path (DSM UI or SSH with `sudo`); the MCP account can verify the result but cannot read `/volume1/@sharesnap`.
 
 ## ⚙️ Configuration Options
 

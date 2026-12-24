@@ -343,14 +343,18 @@ def test_project_get_omits_compose_environment_and_secret_fields():
     ):
         result = container.get_project("media")
 
+    # `env` is replaced by its variable names; values never reach the caller.
     assert result == {
         "success": True,
         "data": {
             "id": "abc-123",
             "name": "media",
-            "containers": [{"name": "media-app", "status": "running"}],
+            "containers": [
+                {"name": "media-app", "status": "running", "env_keys": ["TOKEN"]}
+            ],
         },
     }
+    assert "secret" not in json.dumps(result)
 
 
 def test_project_update_quotes_service_portal_params_like_create():
@@ -1075,3 +1079,98 @@ def test_container_health_summary_rejects_non_list_containers_field(containers):
         result = container.health_summary()
     assert result["success"] is False
     assert result["error"]["code"] == "invalid_inventory"
+
+
+def test_project_update_omits_container_environment_from_response():
+    """DSM echoes full container inspect output on update; env values must not reach the caller."""
+    container = _container()
+
+    with patch(
+        "utils.synology_api.requests.post",
+        side_effect=[
+            _successful_response({"abc-123": {"id": "abc-123", "name": "media"}}),
+            _successful_response(
+                {
+                    "id": "abc-123",
+                    "name": "media",
+                    "content": "services:\n  app:\n    environment:\n      TOKEN: secret",
+                    "containers": [
+                        {
+                            "Name": "/media-app",
+                            "Config": {"Image": "caddy:latest", "Env": ["TOKEN=secret", "DB_PASSWORD=secret"]},
+                        }
+                    ],
+                }
+            ),
+        ],
+    ):
+        result = container.update_project(name="media", content="services: {}\n")
+
+    assert result["success"] is True
+    assert "secret" not in json.dumps(result)
+    assert result["data"]["containers"][0]["Config"]["Image"] == "caddy:latest"
+
+
+def test_unbounded_inventory_opts_out_of_the_session_retry():
+    """A whole-inventory list must not be repeated after a session error.
+
+    The shared client reissues a request once when DSM answers 106/107/119.
+    For an unbounded list that would do DSM's expensive work twice (#157), so
+    `limit=-1` opts out and a bounded page keeps the retry.
+    """
+    container = _container()
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs)
+        return {"success": True, "data": {}}
+
+    container._api = MagicMock()
+    container._api.post.side_effect = capture
+
+    container.list_containers(limit=-1)
+    container.list_containers(offset=0, limit=50)
+    container.list_images(limit=-1)
+    container.list_images(offset=0, limit=50)
+
+    assert [c.get("session_retry") for c in calls] == [False, True, False, True]
+
+
+def test_no_reissue_still_recovers_the_session():
+    """session_retry=False skips the expensive reissue, never the relogin.
+
+    Skipping the relogin too would strand every later call on the dead SID:
+    the shared client is cached per base_url and nothing else refreshes it.
+    """
+    from utils.synology_api import SynologyAPIClient
+
+    client = SynologyAPIClient("https://nas.example.com:5001", "dead-sid", syno_token="old")
+    expired = {"success": False, "error": {"code": 106}}
+    with patch.object(client, "_do_request", return_value=expired) as do_request, patch(
+        "utils.synology_api._try_relogin", return_value=("fresh-sid", "new-token")
+    ) as relogin:
+        result = client.request(
+            "SYNO.Docker.Container", "list", 1, None, use_post=True, session_retry=False
+        )
+
+    assert result["error"]["code"] == 106  # the caller sees the failure
+    relogin.assert_called_once()  # the session is recovered regardless
+    assert do_request.call_count == 1  # ...but the call is not repeated
+    assert client.session_id == "fresh-sid"
+
+
+def test_the_reissue_still_happens_by_default():
+    """A bounded call keeps the whole recovery: relogin, then retry once."""
+    from utils.synology_api import SynologyAPIClient
+
+    client = SynologyAPIClient("https://nas.example.com:5001", "dead-sid", syno_token="old")
+    expired = {"success": False, "error": {"code": 106}}
+    ok = {"success": True, "data": {}}
+    with patch.object(client, "_do_request", side_effect=[expired, ok]) as do_request, patch(
+        "utils.synology_api._try_relogin", return_value=("fresh-sid", "new-token")
+    ) as relogin:
+        result = client.request("SYNO.Docker.Container", "list", 1, None, use_post=True)
+
+    assert result["success"] is True
+    relogin.assert_called_once()
+    assert do_request.call_count == 2

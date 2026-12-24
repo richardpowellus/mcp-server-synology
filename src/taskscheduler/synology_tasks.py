@@ -288,8 +288,8 @@ class SynologyTaskScheduler:
     def set_script_task(
         self,
         name: str,
-        script: str,
-        trigger: str,
+        script: Optional[str],
+        trigger: Optional[str],
         owner: str = "root",
         enable: bool = True,
         schedule: Optional[Dict[str, Any]] = None,
@@ -473,7 +473,7 @@ class SynologyTaskScheduler:
             pick = next((r for r in runs if r.get("result_id") == result_id), None) if result_id is not None else max(runs, key=lambda r: r.get("result_id", 0))
             if pick is None:
                 return _refused("not_found", f"No result {result_id} for {name!r}.")
-            out = {
+            out: Dict[str, Any] = {
                 "success": True,
                 "task": name,
                 "runs": len(runs),
@@ -594,7 +594,7 @@ class SynologyTaskScheduler:
         before = described.get("data") if described.get("success") else self._shape_other(row)
         if row.get("type", "").startswith("event"):
             related = self._get("SYNO.Core.EventScheduler", "list_relate", 1, {"task_name": name, "relate_type": 1})
-            dependents = sorted({r.get("task_name") for r in (_data(related) or []) if isinstance(r, dict)}) if related.get("success") else []
+            dependents = sorted({str(r["task_name"]) for r in (_data(related) or []) if isinstance(r, dict) and r.get("task_name")}) if related.get("success") else []
             if dependents:
                 return _refused("has_dependents", f"{name!r} is depended on by {dependents}; delete or change those first.")
             result = self._post("SYNO.Core.EventScheduler", "delete", 1, {"task_name": name})

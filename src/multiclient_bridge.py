@@ -18,13 +18,15 @@ import os
 import signal
 import sys
 from typing import TYPE_CHECKING, Any, Dict, Optional
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     from mcp_server import SynologyMCPServer
-from urllib.parse import urlparse
 
+import mcp.types as types
 import websockets
 
+from audit import is_secret_key
 from config import config
 from mcp_server import ToolFailureError
 from tool_safety import fence_content
@@ -46,33 +48,11 @@ logger = logging.getLogger(__name__)
 # `chap_password` (synology_target_create, an iSCSI CHAP secret) was absent and
 # was logged verbatim.
 #
-# tests/test_bridge_log_redaction.py re-checks this list against the live
-# schemas, so a new credential field fails the suite rather than logging
-# silently -- but only for names its pattern recognises as credential-shaped.
-# That pattern covers the fields in use today plus the obvious shapes a new one
-# would take; a credential field named something it does not anticipate still
-# needs this set updated by hand.
-_REDACTED_KEYS = frozenset(
-    {
-        "_sid",
-        "authorization",
-        "chap_password",
-        "credential",
-        "credentials",
-        "device_id",
-        "did",
-        "otp_code",
-        "passwd",
-        "password",
-        "secret",
-        "secrets",
-        "session_id",
-        "sid",
-        "syno_token",
-        "synotoken",
-        "token",
-    }
-)
+# Masking keys come from audit.is_secret_key -- the same single source the
+# audit trail uses -- so the two log surfaces cannot drift apart. The
+# schema-coverage test in tests/test_bridge_log_redaction.py still forces new
+# credential-shaped fields through that matcher.
+
 
 
 def _redact(value: Any) -> Any:
@@ -88,7 +68,7 @@ def _redact(value: Any) -> Any:
     """
     if isinstance(value, dict):
         return {
-            key: ("***" if str(key).lower() in _REDACTED_KEYS else _redact(item))
+            key: ("***" if is_secret_key(str(key)) else _redact(item))
             for key, item in value.items()
         }
     if isinstance(value, list):
@@ -114,6 +94,7 @@ class MCPBridge:
         self.mcp_server: "SynologyMCPServer | None" = None
         self.running = False
         self.shutdown_event = asyncio.Event()
+        self._upload_tasks: set[asyncio.Task] = set()
 
     async def _initialize_mcp_server(self) -> bool:
         """Initialize the MCP server instance."""
@@ -218,6 +199,26 @@ class MCPBridge:
                         },
                     }
 
+                if isinstance(result, types.InputRequiredResult):
+                    # Not reachable today: this path passes no request context,
+                    # so _confirm_destructive fails closed instead of asking.
+                    # Guarded so a future caller cannot iterate a non-list and
+                    # so the failure is a clear refusal rather than a TypeError.
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "isError": True,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"{tool_name} needs confirmation, which this bridge "
+                                    "cannot collect. Use the stdio or HTTP transport.",
+                                }
+                            ],
+                        },
+                    }
+
                 return {
                     "jsonrpc": "2.0",
                     "id": request_id,
@@ -243,8 +244,14 @@ class MCPBridge:
                 "error": {"code": -32603, "message": f"Internal error: {str(e)}"},
             }
 
-    async def _handle_message(self, message: str, client_type: str) -> Optional[str]:
-        """Handle incoming message from any client."""
+    async def _handle_message(self, message: str | bytes, client_type: str) -> Optional[str]:
+        """Handle incoming message from any client.
+
+        A websocket frame arrives as `str` or `bytes` depending on the client
+        and the frame. `json.loads` takes either and applies its own encoding
+        detection, so the payload is passed through rather than decoded here --
+        decoding would reject a BOM-prefixed frame that used to parse.
+        """
         try:
             data = json.loads(message)
             method = data.get("method", "unknown")
@@ -284,6 +291,23 @@ class MCPBridge:
         except Exception as e:
             logger.error(f"❌ {client_type}: error handling message: {e}")
             return None
+
+    @staticmethod
+    def _is_upload(message: str | bytes) -> bool:
+        try:
+            data = json.loads(message)
+            return data["method"] == "tools/call" and data["params"]["name"] == "upload_file"
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return False
+
+    async def _answer(self, websocket, message: str | bytes) -> None:
+        try:
+            response = await self._handle_message(message, "XIAOZHI")
+            if response:
+                await websocket.send(response)
+        except Exception as e:
+            logger.error(f"❌ Error handling message: {e}")
+            # Don't break on message handling errors, just log them
 
     async def _stdio_handler(self):
         """Handle stdio communication using shared MCP stdio server."""
@@ -379,13 +403,13 @@ class MCPBridge:
                             # Don't reset connection_start_time - we need it for disconnect logging
                             logger.debug(f"✅ Connection stable for {connection_duration:.1f}s")
 
-                    try:
-                        response = await self._handle_message(message, "XIAOZHI")
-                        if response:
-                            await websocket.send(response)
-                    except Exception as e:
-                        logger.error(f"❌ Error handling message: {e}")
-                        # Don't break on message handling errors, just log them
+                    if self._is_upload(message):
+                        # Can run for hours; everything else stays in order.
+                        task = asyncio.create_task(self._answer(websocket, message))
+                        self._upload_tasks.add(task)
+                        task.add_done_callback(self._upload_tasks.discard)
+                    else:
+                        await self._answer(websocket, message)
 
             except websockets.exceptions.ConnectionClosed as e:
                 connection_duration = (
@@ -433,6 +457,11 @@ class MCPBridge:
                 logger.error(f"🤖 Xiaozhi connection error: {e}")
                 consecutive_failures += 1
             finally:
+                # Nobody is left to answer, and they would keep the upload threads.
+                uploads = list(self._upload_tasks)
+                for task in uploads:
+                    task.cancel()
+                await asyncio.gather(*uploads, return_exceptions=True)
                 # Ensure websocket is properly closed.
                 #
                 # No `.closed` guard: that attribute belonged to the legacy

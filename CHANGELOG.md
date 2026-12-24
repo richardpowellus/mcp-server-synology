@@ -3,12 +3,187 @@
 ## [Unreleased]
 
 ### Added
+- **`upload_file`** — stream a file of any size from a directory on the server to the NAS.
+  `create_file` takes its content from the model and stops at 8 MiB. The tool is listed only
+  when `MCP_UPLOAD_DIR` is set, so other deployments see no change in `tools/list`. It has no
+  overwrite option: an existing destination is an error. Symlinks in the source path are refused,
+  the byte count is verified on the NAS, and the source is left in place.
+
+### Fixed
+- File Station request errors no longer contain the DSM session id.
+- A tool call cancelled by the client now leaves a `cancelled` audit record.
+
+### Changed
+- **The usage skill is replaced by an Agent usage section in the README** — `skills/synology-nas/`
+  is removed. Its tool-selection, targeting/auth, path, destructive-confirmation and Container
+  Manager rules now live in the README's "Agent usage" section, and the most important ones are in
+  tool descriptions themselves. The separate skill duplicated the MCP's own docs and could
+  not rotate independently of the tools it described — it had to carry workarounds for stale
+  tool text, the `synology_list_nas` description still pointed at `secrets.json`, and its
+  tool count was hard-coded.
+- **Tool descriptions state the safe workflow** — `synology_health_summary` prefers the aggregate
+  call over fan-out, `delete` states the confirmation/trash contract, and
+  `synology_container_registry_download` documents the GHCR flow. `synology_list_nas` now names the
+  real settings path (`~/.config/synology-mcp/settings.json`) instead of `secrets.json`.
+
+## [1.10.0] - 2026-12-07
+
+### Added
+- **`MCP_DISABLED_TOOL_DOMAINS`** — withhold whole tool domains from the catalog,
+  comma-separated `tools/<domain>.py` module names (`MCP_DISABLED_TOOL_DOMAINS=container,nfs`).
+  For a deployment that manages part of the NAS another way and does not want the MCP client
+  able to reach it at all. Withheld means absent from `tools/list` and uncallable, same as a
+  profile; the two filters compose. An unknown domain name aborts startup rather than silently
+  filtering nothing. `MCP_TOOL_PROFILE` alone cannot do this: `read_only` withholds 18 of the 34
+  container tools but leaves the 16 read-only ones — including the unbounded inventory — reachable.
+  See the new README note on their cost.
+- **README: Container Manager inventory is not a cheap read** — `synology_container_health_summary`,
+  `synology_container_disk_usage` and the image-prune inventory ask DSM for its whole unbounded
+  container list. On a large installation that was observed to make DSM regenerate Container
+  Manager profiles for 77 seconds and past the 60-second client timeout, including for containers
+  created outside Container Manager. (#157)
+- **A whole-inventory listing is no longer repeated after a session error** — the shared client
+  reissues a request once when DSM answers 106/107/119 (session timeout, displaced, SID not
+  found). `list_containers` and `list_images` now opt an unbounded list (`limit=-1`) out of that
+  reissue only: a relogin is still attempted, so on a healthy connection the caller gets the
+  failure back with a live session rather than being stranded on an expired one, and the expensive
+  work is not done twice. If the relogin itself fails, the SID stays expired and the failure is
+  returned unchanged.
+  That covers every whole-inventory listing — `synology_container_list`,
+  `synology_container_image_list`, `synology_container_health_summary`,
+  `synology_container_disk_usage`, the image-prune inventory, and the image lookup behind
+  `synology_container_image_delete`.
+  Bounded pages and the small lookup lists (`list_projects`, `list_networks`, `list_registries`)
+  keep the retry. This is the other half of #157's suggestion to avoid automatic retries of
+  expensive inventory calls.
+- **Startup log reports both withholding filters** — alongside the count `MCP_TOOL_PROFILE`
+  withheld, it now reports how many tools `MCP_DISABLED_TOOL_DOMAINS` removed, so a deployment
+  can tell from one line which filter is responsible for a missing tool.
+
+### Fixed
+- **Audit `duration_ms` no longer reports a clock reading** — the pre-execution records that go
+  through `_record_audit` (`unknown_tool`, `rejected_unknown_argument`, `rejected_by_profile`, the
+  `confirmation_*` refusals and `confirmation_requested`) passed `started=0.0`, so it computed
+  `(time.perf_counter() - 0.0) * 1000` and wrote the monotonic clock's absolute value as the
+  call's duration — around 1.1e9 ms on a host with 12.8 days of uptime. Two further records that are
+  not timed calls, `tool_intent` and `delete_placement`, were written directly with
+  `duration_ms=0.0` and so read as "took no time". All of them now carry `duration_ms: null`.
+  **This changes the audit log's shape for those records:** a consumer that assumed `duration_ms`
+  is always a number will now see `null`. The `ok`/`error` records of a completed call are
+  unaffected and still report a measured duration. (#158)
+- **Tool profiles hold at dispatch, not only at registration** — `_dispatch_tool` now applies
+  `MCP_TOOL_PROFILE` a second time, so a listed additive tool that a call's arguments make
+  destructive is refused before the confirmation prompt instead of running once approved. No
+  shipped tool has that shape today (every tool `risk_for` can escalate is annotated destructive
+  and withheld at registration); the guard keeps the profile's promise when one is added.
+### Security
+- **No compiler or build packages in the Docker image** — `gcc` was installed directly in the
+  final `python:3.13-slim` stage, so a compiler and `linux-libc-dev`/`libc6-dev` shipped in every
+  published image. `linux-libc-dev` carried all three CRITICAL findings in the Trivy scan of
+  1.9.0. Nothing in the project compiles — every package pip resolves, direct and transitive,
+  comes from a prebuilt wheel on `linux/amd64` and `linux/arm64` — so the apt block is deleted
+  rather than moved to a builder stage. A new `docker-ci.yml` workflow builds both platforms when
+  the Dockerfile, `.dockerignore` or anything the Dockerfile copies changes, asserts the amd64
+  image has no compiler and no Debian build packages and runs as the promised non-root user, and
+  runs the entrypoint far enough to register its tools, then Trivy-scans the built image
+  and fails on any CRITICAL finding (HIGH findings are reported in the job summary only). (#156)
+- **The Docker base image is pinned and refreshed by Dependabot** — the Dockerfile
+  pins `python:3.13.18-slim` by tag and digest, and Dependabot opens a PR for each new
+  3.13.x release, which `docker-ci.yml` builds, scans and smoke-tests. Newer Python
+  minors are ignored. **The image's base is frozen to the pin until such a PR is merged**,
+  instead of following `python:3.13-slim` on each release build. Dependabot is not
+  guaranteed to notice a rebuild of the same tag, so a new weekly workflow,
+  `base-image-drift.yml`, fails when the pin no longer matches its tags and prints
+  the manual update. It only reports; it opens no PR. (#165)
+- **Container project create and update no longer return environment values** — `update_project`
+  returned DSM's raw project `update` response, which carries docker-inspect output for every
+  container, `Config.Env` included as `NAME=value` strings. `create_project` with compose content
+  returns that same response, so both tools handed those values to the MCP client. Both results
+  now go through the sanitising that `get_container` and `get_project` already apply (#144):
+  environment variable names only, and the echoed compose source is dropped as well. Errors
+  are returned unchanged. (#153)
+
+
+## [1.9.0] - 2026-11-21
+
+### Added
+- **Published Docker image** — a new `docker-publish.yml` workflow builds the existing `Dockerfile`
+  for `linux/amd64` and `linux/arm64` and pushes it to
+  `ghcr.io/atom2ueki/mcp-server-synology` on every release tag, so a deployment can
+  `docker pull` instead of cloning and building. Stable releases get `X.Y.Z`, `X.Y` and `latest`;
+  pre-releases (e.g. `1.9.0rc1`) get only their own version tag and never `latest`. The first
+  image appears with the first release tagged after this workflow exists. It needs no secrets,
+  only the workflow's `GITHUB_TOKEN`. The image still contains no credentials. A manual run from
+  a branch publishes `edge`.
+- **`MCP_FILESTATION_WRITE_PATHS`** — optional, comma-separated allow-list for File Station
+  writes (`create_directory`, `create_file`, `copy_file`, `move_file`, `rename_file`,
+  `delete`), overridable per NAS with `synology.<name>.filestation_write_paths`. Moves
+  check the source as well, since removing it is a write; copies check only the
+  destination. Out-of-list targets fail with `path_outside_roots` before the write, and
+  every write still refuses share/volume/filesystem roots. Empty (default) keeps prior
+  behaviour. (#140)
+- **`MCP_TOOL_PROFILE`** — `full` (default), `no_destructive` or `read_only` filters the
+  tool registry at registration, so a withheld tool is never listed and cannot be called. A
+  `ToolSpec` cannot be declared without annotations, so there is no unclassified path a
+  profile could hide; session tools stay available in every profile. Same key as
+  `server.tool_profile` in settings.json.
+- **Container details no longer leak environment values** — `synology_container_get`
+  returns `env_keys` (variable names only) for `Config.Env` and `profile.env_variables`;
+  credential-shaped keys are dropped at any depth. `get_project` benefits from the same
+  sanitizer, which now also recognises `env_variables`. (#139)
 - **`password_env` per-NAS setting** names an environment variable to read the NAS password from
   when `settings.json` is loaded, so a launcher can pass it in from a secret manager and the file
   never stores it. Previously a `settings.json` entry needed a plaintext `password`, and the legacy
   `SYNOLOGY_PASSWORD` variable only applied when no NAS was defined, which also meant no persisted
   `device_id`. An entry that sets both `password` and `password_env`, or whose variable is unset or
   empty, is skipped with a warning. (#137)
+- **Per-call audit trail** — every tool call appends one JSON line to
+  `logs/audit.jsonl` (path configurable): timestamp, run id, tool, risk class,
+  target path, arguments with credential-shaped keys masked and long values
+  truncated, outcome, duration and error. The trail exists because DSM's Log
+  Center needs an admin account the MCP deliberately does not have
+  (`SYNO.Core.SyslogClient.Log` → 105), which left operators reconstructing a
+  timeline from session transcripts. It is append-only, written `0600`, and
+  rotates by size (`MCP_AUDIT_LOG`, `MCP_AUDIT_MAX_BYTES`, `MCP_AUDIT_KEEP`,
+  `MCP_AUDIT`), with the same keys under `server.audit` in `settings.json`.
+  Failure policy is asymmetric on purpose: **before** a destructive tool runs
+  the server persists a flushed intent record and refuses the call with
+  `audit_unavailable` if it is not; **after** any call the append is best
+  effort, because the action already happened and a lost line must not turn a
+  success into an error for the caller.
+- **Per-tool risk tier, derived from the tool's own annotations** — `src/tool_policy.py`
+  maps the declared MCP hints to the tier the audit trail records and the confirmation
+  gate uses (`read` / `additive` / `destructive`), plus dynamic escalation when
+  `overwrite=true` or a password argument appears. The declared hints are what a client
+  may act on; the server's own gate never relies on the client honouring them. A
+  `{name, value}` header record (as in `custom_headers`) masks its value when the name is
+  a credential header, so a bearer token never reaches the trail. A DSM update install
+  without `confirm=true` is a read-only precheck and stays outside the confirmation gate.
+- **`skills/synology-recovery/`** — the snapshot-restore runbook distilled from
+  a real incident: inventory, snapshot-vs-live diff, missing-only restore with
+  `cp --reflink=always` (2.3 TB back in minutes, no extra space), verification by
+  counts and checksums, the stale-mount trap, and the rule that `rm -rf` must
+  never touch a mount point.
+- **Destructive tools require confirmation, bound to the exact call** — on an
+  MCP `2026-07-28` connection the server answers the first call with
+  `InputRequiredResult` (an `elicitation/create` form plus an HMAC-signed,
+  single-use, expiring `requestState`) and executes only on the retry that
+  carries the approval. Unsupported clients fail closed; no model-callable
+  token issuer is exposed. State uses per-process signatures, fresh nonces,
+  short expiry and atomic consumption. Overwrite-capable file tools also go
+  through this gate when `overwrite=true`. `MCP_CONFIRM=mrtr|off`.
+- **Capability-detected soft delete** — `delete` first moves the target into
+  `<share>/#trash/<date>/` (a same-share move: instant, no extra space) and
+  falls back to a normal delete when the share cannot host the folder. Nothing
+  is assumed: `MCP_TRASH=auto` probes, `always` refuses when the trash is
+  unavailable, `never` deletes directly, and `MCP_TRASH_DIR` accepts an
+  absolute `{share}` template for accounts that cannot write the share root.
+  The audit trail records the placement (`event: "delete_placement"`,
+  `outcome: soft|hard`, `trash_path`). This is independent of DSM's Recycle
+  Bin and does not require it to be enabled. Ambiguous paths and share-root
+  deletes are refused. Move failures never fall through to a hard delete.
+  Trash collisions preserve the source name in a unique subdirectory.
+
 - **Login Portal reverse proxy tools** — `synology_reverse_proxy_list`, `_get`, `_create`, `_update`
   and `_delete`, plus `synology_access_control_profile_list`, wrapping
   `SYNO.Core.AppPortal.ReverseProxy` and `SYNO.Core.AppPortal.AccessControl`. Entries are returned
@@ -37,15 +212,17 @@
   answer so a possibly-applied write is never blindly retried; a write DSM confirmed whose
   read-back then fails is reported as a success flagged `verified: false` with the read-back
   error, never as a plain failure. Enabling auto-block is refused
-  while the allow list is empty. The tools are classified in `src/tool_safety.py`. (#130)
+  while the allow list is empty. Each tool's annotations live on its `ToolSpec` in
+  `src/tools/`; `src/tool_policy.py` derives the risk tier from them. (#130)
 
-- **MCP safety annotations on every tool.** Each tool now carries `ToolAnnotations`: 54 are
-  read-only, 20 additive (create, start, pause, grant, download; `destructiveHint: false`), and 35
-  destructive (delete, overwrite, rename, stop, replace config, remove access, change security
-  settings). Clients use these hints to decide what to auto-approve and what to confirm; without
-  them MCP treats every tool as destructive, so a client could not tell `list_directory` from
-  `delete`. The classification lives in `src/tool_safety.py`, and registering a tool that is not
-  in it raises, so a new tool cannot ship unclassified.
+- **MCP safety annotations on every tool.** Each tool declares `ToolAnnotations` on its
+  `ToolSpec`: 54 are read-only, 18 additive (create, start, pause, grant, download;
+  `destructiveHint: false`), and 35 destructive (delete, overwrite, rename, stop, replace
+  config, remove access, change security settings), plus the conditional login/logout pair
+  (also additive). Clients use these hints to decide what to auto-approve and what to
+  confirm; without them MCP treats every tool as destructive, so a client could not tell
+  `list_directory` from `delete`. A spec cannot exist without annotations, and an omitted
+  `destructiveHint` stays destructive, matching the protocol default.
 - **Tool output is fenced as untrusted data.** Every successful result is wrapped in an
   `<untrusted-data id="...">` block with a one-line preamble telling the model the content came
   from the NAS and is data, not instructions. File names, file contents, container logs and
@@ -57,6 +234,14 @@
   (`input_schema`, `read_only_hint`).
 
 ### Fixed
+- **Group membership changes now apply** — `synology_add_user_to_group` and
+  `synology_remove_user_from_group` sent `join_groups`/`leave_groups`, which DSM
+  accepts with a task_id but never applies; the #90 read-back then reported
+  "queued, not applied". They now send `join_group` and `leave_group` (singular),
+  both on every call with the unused side as `[]`, matching DSM's own dialog and
+  the community `synology-api` client, whose wire keys are singular despite its
+  plural Python arguments. Reported on DSM 7.3.2 and 7.4.1: the plural form
+  returns a task_id but leaves membership unchanged. (#147)
 - **`delete` refuses a share root.** File Station paths are share-relative and directories are
   deleted recursively, but the guard listed filesystem paths (`/volume1`, `/etc`, ...) that, apart
   from `/homes`, cannot occur in a share-relative File Station path, so `delete("/photos")` would
@@ -81,6 +266,21 @@
 - `synology_container_image_pull`, `synology_container_registry_download` and
   `synology_container_registry_tags` declare `repository` as required. The handlers already read it
   unconditionally, so a call without it failed with a bare `KeyError: 'repository'`.
+
+### Changed
+- **One declaration per tool** — `src/tools/` now holds a `ToolSpec` per tool with
+  its description, JSON schema, handler and MCP safety annotations. The
+  `tool_safety` name tables, `annotations_for()` and `unclassified()` are gone;
+  a tool cannot be declared without a classification, and an unknown handler
+  fails at registration. `tools/list` returns the same 107 tools with the same
+  descriptions, schemas and annotations (verified against the old registry);
+  only `synology_health_summary` moves position, to sit with the health tools.
+- File Station handlers share `_base_url_for`/`_filestation_for`; write
+  handlers still admit the target before resolving a session, so a refused
+  path is reported first.
+- **`delete` no longer executes on the first call by default.** It returns
+  a standard confirmation form, or `confirmation_required` for unsupported clients. Set `MCP_CONFIRM=off` to restore
+  the old single-call behaviour; the audit trail still records every call.
 
 ## [1.8.0] - 2026-09-29
 

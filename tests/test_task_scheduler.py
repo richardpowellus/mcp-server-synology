@@ -407,3 +407,56 @@ class TestServerGuards:
         names = set(self.server()._tool_registry)
         assert {"synology_task_list", "synology_task_set", "synology_task_run", "synology_task_result",
                 "synology_task_delete", "synology_task_output_set"} <= names
+
+
+class TestServerDispatch:
+    """Each handler, driven through _dispatch_tool, reaches its module method
+    and renders the result. The guard tests above stop before rendering, so a
+    handler calling a helper the server no longer has passed every one of them."""
+
+    def server(self, tmp_path):
+        from audit import AuditLog
+
+        srv = SynologyMCPServer()
+        srv.sessions[BASE] = "sid"
+        srv.audit = AuditLog(tmp_path / "audit.jsonl", run_id="test")
+        tasks = MagicMock()
+        srv.task_instances[BASE] = tasks
+        return srv, tasks
+
+    @pytest.mark.parametrize("tool, args, method", [
+        ("synology_task_list", {}, "list_tasks"),
+        ("synology_task_result", {"name": "x"}, "task_result"),
+        ("synology_task_set", {"name": "x", "script": "id", "trigger": "bootup", "confirm": True}, "set_script_task"),
+        ("synology_task_run", {"name": "x", "confirm": True}, "run_task"),
+        ("synology_task_delete", {"name": "x", "confirm": True}, "delete_task"),
+        ("synology_task_output_set", {"enable": True, "output_path": "docker/logs", "confirm": True}, "set_output_saving"),
+    ])
+    def test_success_is_rendered(self, tmp_path, tool, args, method):
+        srv, tasks = self.server(tmp_path)
+        getattr(tasks, method).return_value = {"success": True, "data": {"tool": tool}}
+        result = asyncio.run(srv._dispatch_tool(tool, {**args, "base_url": BASE}))
+        assert getattr(tasks, method).called
+        assert json.loads(result[0].text)["data"] == {"tool": tool}
+
+    def test_module_refusal_sets_is_error(self, tmp_path):
+        srv, tasks = self.server(tmp_path)
+        tasks.delete_task.return_value = {"success": False, "error": {"code": "not_found"}}
+        with pytest.raises(ToolFailureError) as e:
+            asyncio.run(srv._dispatch_tool("synology_task_delete", {"name": "x", "confirm": True, "base_url": BASE}))
+        assert e.value.payload["error"]["code"] == "not_found"
+
+
+def test_task_tools_are_classified():
+    from tool_policy import Risk, risk_for
+    from tools import DOMAINS
+
+    specs = {spec.name: spec for spec in DOMAINS["task_scheduler"]}
+    assert {n: risk_for(s.annotations, n) for n, s in specs.items()} == {
+        "synology_task_list": Risk.READ,
+        "synology_task_result": Risk.READ,
+        "synology_task_set": Risk.DESTRUCTIVE,
+        "synology_task_run": Risk.DESTRUCTIVE,
+        "synology_task_delete": Risk.DESTRUCTIVE,
+        "synology_task_output_set": Risk.DESTRUCTIVE,
+    }

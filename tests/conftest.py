@@ -58,6 +58,52 @@ def _safe_print(*args, **kwargs):
 
 builtins.print = _safe_print
 
+# The destructive-confirmation gate is part of the server under test, but most
+# of the suite exercises handlers directly and has no client that can answer a
+# 2026-07-28 form. Default it off; suites that test the gate itself opt in with
+# @pytest.mark.confirmation (see test_confirmation_flow.py).
+@pytest.fixture(autouse=True)
+def _confirmation_gate_default_off(request, monkeypatch):
+    if request.node.get_closest_marker("confirmation"):
+        return
+    # Patch the object the server actually reads. tests/test_config.py reloads
+    # the config module, after which `from config import config` yields a
+    # different singleton than mcp_server's binding; patching only the fresh
+    # one left the server reading an unpatched copy and the gate firing.
+    import mcp_server
+
+    monkeypatch.setattr(mcp_server.config, "confirm_mode", "off")
+    import config as config_module
+
+    if config_module.config is not mcp_server.config:
+        monkeypatch.setattr(config_module.config, "confirm_mode", "off")
+
+
+# Any documented switch that changes the tool catalog leaks in the same way:
+# config reads .env at construction, so a developer who sets one there breaks
+# every test that asserts on the catalog, for a reason they cannot see. Pin the
+# catalog-affecting defaults here so the suite is hermetic; a test exercising a
+# switch sets it itself, and its monkeypatch runs after this fixture so it wins.
+#
+# MCP_DISABLED_TOOL_DOMAINS was 73 tests across four files; MCP_TOOL_PROFILE
+# (read_only) was 132 across seven. Both singletons are patched for the same
+# reason as the confirmation gate above: tests/test_config.py reloads the
+# config module, after which `from config import config` is a fresh object.
+@pytest.fixture(autouse=True)
+def _catalog_settings_are_hermetic(monkeypatch):
+    import config as config_module
+    import mcp_server
+
+    targets = [mcp_server.config]
+    if config_module.config is not mcp_server.config:
+        targets.append(config_module.config)
+    for cfg in targets:
+        monkeypatch.setattr(cfg, "disabled_tool_domains", ())
+        monkeypatch.setattr(cfg, "tool_profile", "full")
+        monkeypatch.setattr(cfg, "upload_dir", "")
+
+
+
 
 # Add src directory to Python path
 src_path = Path(__file__).parent.parent / "src"
@@ -196,6 +242,9 @@ def test_destination(download_station):
 # Test markers for categorizing tests
 def pytest_configure(config):
     """Configure custom pytest markers."""
+    config.addinivalue_line(
+        "markers", "confirmation: needs the destructive-confirmation gate ON (default mrtr)"
+    )
     config.addinivalue_line("markers", "real_nas: tests that require real NAS connection")
     config.addinivalue_line("markers", "destructive: tests that modify NAS state")
     config.addinivalue_line("markers", "slow: tests that may take a long time")

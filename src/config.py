@@ -13,6 +13,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
+from paths import normalize_roots
+
 # Setup logger
 logger = logging.getLogger("synology-mcp")
 
@@ -21,43 +23,28 @@ XDG_CONFIG_HOME: Path = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".c
 CONFIG_DIR = XDG_CONFIG_HOME / "synology-mcp"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 
-# Example settings.json structure for documentation
-SETTINGS_JSON_EXAMPLE = """
-{
-  "synology": {
-    "nas1": {
-      "host": "192.168.1.100",
-      "port": 5000,
-      "username": "admin",
-      "password": "your_password",
-      "note": "Primary NAS at home"
-    },
-    "nas2": {
-      "host": "192.168.1.200",
-      "port": 5001,
-      "username": "admin",
-      "password": "your_password",
-      "note": "Backup NAS"
-    }
-  },
-  "xiaozhi": {
-    "enabled": false,
-    "token": "your_xiaozhi_token",
-    "endpoint": "wss://api.xiaozhi.me/mcp/"
-  },
-  "server": {
-    "auto_login": true,
-    "verify_ssl": false,
-    "session_timeout": 3600,
-    "debug": false,
-    "log_level": "INFO"
-  }
-}
-"""
+# The checkout root (the directory holding src/). Relative runtime paths --
+# the audit trail and the confirmation secret -- resolve against it, not the
+# process's working directory: an MCP host launches the server from wherever
+# it likes (a supervisor's own cwd, a workspace root), and a relative default
+# would then scatter logs/ into that directory. In Docker the WORKDIR is this
+# root, so the documented ./logs mount is unchanged.
+PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+
+
+def _resolve_runtime_path(path: str) -> str:
+    """`path` with ~ expanded, and a relative path anchored at PROJECT_ROOT."""
+    expanded = Path(path).expanduser()
+    return str(expanded if expanded.is_absolute() else PROJECT_ROOT / expanded)
+
+
 
 
 class SynologyConfig:
     """Configuration manager for Synology MCP Server."""
+
+    audit_log_path: str
+    confirm_secret_file: str
 
     def __init__(self, env_file: Optional[str] = None):
         """Initialize configuration from settings.json."""
@@ -69,6 +56,8 @@ class SynologyConfig:
 
         self._load_env_settings()
         self._load_settings()
+        self.audit_log_path = _resolve_runtime_path(self.audit_log_path)
+        self.confirm_secret_file = _resolve_runtime_path(self.confirm_secret_file)
 
     def _load_env_settings(self):
         """Load non-sensitive settings from environment / .env."""
@@ -110,6 +99,64 @@ class SynologyConfig:
         # don't need this. Read-only here; auto-login consumes it but does
         # not clear it (auto-login only runs once per process start today).
         self.synology_otp_code = os.getenv("SYNOLOGY_OTP_CODE")
+
+        # Audit trail (src/audit.py). On by default: it is the only per-call
+        # record readable without DSM admin rights, and a destructive call is
+        # refused when the trail cannot be written.
+        self.audit_enabled = os.getenv("MCP_AUDIT", "true").lower() != "false"
+        self.audit_log_path = os.getenv("MCP_AUDIT_LOG", "logs/audit.jsonl")
+        self.audit_log_max_bytes = int(os.getenv("MCP_AUDIT_MAX_BYTES", str(10 * 1024 * 1024)))
+        self.audit_log_keep = int(os.getenv("MCP_AUDIT_KEEP", "5"))
+
+        # Confirmation for destructive tools (src/confirm.py).
+        #   mrtr  — ask via the 2026-07-28 round-trip; unsupported clients refuse
+        #   off   — no confirmation (audit still records the call)
+        self.confirm_mode = os.getenv("MCP_CONFIRM", "mrtr").lower()
+        self.confirm_ttl_seconds = int(os.getenv("MCP_CONFIRM_TTL_SECONDS", "300"))
+        self.confirm_secret = os.getenv("MCP_CONFIRM_SECRET", "")
+        self.confirm_secret_file = os.getenv("MCP_CONFIRM_SECRET_FILE", "logs/.confirm-secret")
+
+        # Soft delete (src/trash.py). `auto` uses <share>/#trash when the share
+        # can host it and falls back to a normal delete when it cannot.
+        self.trash_mode = os.getenv("MCP_TRASH", "auto").lower()
+        self.trash_dir = os.getenv("MCP_TRASH_DIR", "#trash")
+
+        # Opt-in least privilege: which tools exist at all.
+        #   full           — every tool (default)
+        #   no_destructive — read-only + additive tools only
+        #   read_only      — read-only tools only
+        self.tool_profile = os.getenv("MCP_TOOL_PROFILE", "full").lower()
+
+        # Whole tool domains to withhold, comma-separated, named after the
+        # `tools/<domain>.py` module. For a deployment that manages part of the
+        # NAS another way and does not want the MCP client able to reach it at
+        # all -- Docker through Portainer, say: `MCP_DISABLED_TOOL_DOMAINS=container`.
+        # Withheld means absent from tools/list and uncallable, which is stronger
+        # than a client-side deny list. An unknown name aborts startup rather
+        # than silently filtering nothing (see _register_all_tools).
+        self.disabled_tool_domains = tuple(
+            part.strip().lower()
+            for part in os.getenv("MCP_DISABLED_TOOL_DOMAINS", "").split(",")
+            if part.strip()
+        )
+
+        # Optional allow-list for File Station writes, shared by every NAS;
+        # empty means every share. A NAS entry overrides it with
+        # `filestation_write_paths`. Comma-separated so one env var stays
+        # readable in a compose file. Normalized at load so a malformed root
+        # aborts startup instead of silently widening access.
+        self.file_station_write_paths = normalize_roots(
+            part.strip()
+            for part in os.getenv("MCP_FILESTATION_WRITE_PATHS", "").split(",")
+            if part.strip()
+        )
+
+        # Directory on *this host* that `upload_file` may read from. Unset means
+        # the tool is not registered at all. Relative is a configuration error:
+        # it would resolve against whatever the working directory happens to be.
+        self.upload_dir = os.getenv("MCP_UPLOAD_DIR", "").strip()
+        if self.upload_dir and not os.path.isabs(self.upload_dir):
+            raise ValueError(f"MCP_UPLOAD_DIR must be an absolute path: {self.upload_dir}")
 
     def _check_file_permissions(self, path: Path) -> bool:
         """Check if secrets file has safe permissions (0600 or stricter).
@@ -415,6 +462,30 @@ class SynologyConfig:
                         self.http_port = http_section["port"]
                     if "path" in http_section:
                         self.http_path = http_section["path"]
+                    # Audit trail is a security control, not just logging: a
+                    # destructive tool refuses to run when the trail is
+                    # unwritable, so `enabled` here means "enforce and record".
+                    audit_section = server_section.get("audit", {})
+                    if "enabled" in audit_section:
+                        self.audit_enabled = bool(audit_section["enabled"])
+                    if "path" in audit_section:
+                        self.audit_log_path = audit_section["path"]
+                    if "max_bytes" in audit_section:
+                        self.audit_log_max_bytes = int(audit_section["max_bytes"])
+                    if "keep" in audit_section:
+                        self.audit_log_keep = int(audit_section["keep"])
+                    confirm_section = server_section.get("confirm", {})
+                    if "mode" in confirm_section:
+                        self.confirm_mode = str(confirm_section["mode"]).lower()
+                    if "ttl_seconds" in confirm_section:
+                        self.confirm_ttl_seconds = int(confirm_section["ttl_seconds"])
+                    if "tool_profile" in server_section:
+                        self.tool_profile = str(server_section["tool_profile"]).lower()
+                    trash_section = server_section.get("trash", {})
+                    if "mode" in trash_section:
+                        self.trash_mode = str(trash_section["mode"]).lower()
+                    if "dir" in trash_section:
+                        self.trash_dir = trash_section["dir"]
 
                 # Load Synology NAS credentials
                 synology_section = data.get("synology", {})
@@ -527,12 +598,24 @@ class SynologyConfig:
                         )
                         nas_verify_ssl = self.verify_ssl
 
+                    nas_write_paths = nas_info.get("filestation_write_paths")
+                    if nas_write_paths is not None:
+                        if not isinstance(nas_write_paths, list):
+                            raise ValueError(
+                                f"synology.{nas_name}.filestation_write_paths must be "
+                                "a list of absolute paths"
+                            )
+                        nas_write_paths = normalize_roots(
+                            str(path) for path in nas_write_paths
+                        )
+
                     self.nas_configs[nas_name] = {
                         "base_url": base_url,
                         "username": username,
                         "password": password,
 
                         "verify_ssl": nas_verify_ssl,
+                        "filestation_write_paths": nas_write_paths,
                         "note": nas_info.get("note", ""),
                         "otp_code": otp_code,
                         "device_id": device_id,
@@ -558,6 +641,24 @@ class SynologyConfig:
     # ------------------------------------------------------------------
     # Public helpers
     # ------------------------------------------------------------------
+
+    def file_station_write_paths_for(self, base_url: str) -> tuple[str, ...]:
+        """File Station write allow-list for a NAS, by base URL.
+
+        A per-NAS `filestation_write_paths` entry wins; otherwise the global
+        `MCP_FILESTATION_WRITE_PATHS` applies. The global list is the useful
+        default for the single-NAS case, while multi-NAS deployments need
+        different trees per device.
+        """
+        target = self._normalize_base_url(base_url)
+        for cfg in self.nas_configs.values():
+            configured = cfg.get("base_url")
+            if configured and self._normalize_base_url(configured) == target:
+                paths = cfg.get("filestation_write_paths")
+                if paths is not None:
+                    return tuple(paths)
+                break
+        return self.file_station_write_paths
 
     def verify_ssl_for(self, base_url: str) -> bool:
         """Return the SSL verification policy for a NAS, by base URL.
@@ -608,15 +709,6 @@ class SynologyConfig:
             netloc = f"{host}:{port}"
         return urlunsplit((scheme, netloc, parts.path, "", ""))
 
-    @staticmethod
-    def get_config_dir() -> Path:
-        """Return the XDG config directory path."""
-        return CONFIG_DIR
-
-    @staticmethod
-    def get_settings_file() -> Path:
-        """Return the settings file path."""
-        return SETTINGS_FILE
 
     def get_nas_names(self) -> List[str]:
         """Return the list of configured NAS names."""

@@ -108,6 +108,71 @@ class TestSynologyConfig:
                 assert "test_nas" in cfg.nas_configs
                 assert cfg.nas_configs["test_nas"]["base_url"] == "http://192.168.1.100:5000"
 
+    def test_file_station_write_paths_per_nas(self, tmp_path):
+        """A per-NAS list wins; a NAS without one uses the global env value."""
+        secrets_data = {
+            "synology": {
+                "nas1": {
+                    "host": "192.168.1.1",
+                    "port": 5000,
+                    "username": "a",
+                    "password": "b",
+                    "filestation_write_paths": ["/volume1/media/", "/volume1//media"],
+                },
+                "nas2": {"host": "192.168.1.2", "port": 5000, "username": "c", "password": "d"},
+            }
+        }
+
+        secrets_file = tmp_path / "secrets.json"
+        secrets_file.write_text(json.dumps(secrets_data))
+        os.chmod(str(secrets_file), 0o600)
+
+        reload_config()
+
+        with clear_env(MCP_FILESTATION_WRITE_PATHS="/volume1/shared"):
+            with patch("config.SETTINGS_FILE", secrets_file):
+                from config import SynologyConfig
+
+                cfg = SynologyConfig()
+
+                assert cfg.file_station_write_paths_for("http://192.168.1.1:5000") == (
+                    "/volume1/media",
+                )
+                assert cfg.file_station_write_paths_for("http://192.168.1.2:5000") == (
+                    "/volume1/shared",
+                )
+                # Unknown base URL (explicit login, legacy .env mode) uses the global list.
+                assert cfg.file_station_write_paths_for("http://10.0.0.9:5000") == (
+                    "/volume1/shared",
+                )
+
+    def test_file_station_write_paths_reject_invalid_entries(self, tmp_path):
+        """A relative root or a non-list value is a startup error, not a silent pass."""
+        for bad in (["media"], "/volume1/media"):
+            secrets_data = {
+                "synology": {
+                    "nas1": {
+                        "host": "192.168.1.1",
+                        "port": 5000,
+                        "username": "a",
+                        "password": "b",
+                        "filestation_write_paths": bad,
+                    }
+                }
+            }
+            secrets_file = tmp_path / "secrets.json"
+            secrets_file.write_text(json.dumps(secrets_data))
+            os.chmod(str(secrets_file), 0o600)
+
+            reload_config()
+
+            with clear_env():
+                with patch("config.SETTINGS_FILE", secrets_file):
+                    from config import SynologyConfig
+
+                    with pytest.raises(ValueError):
+                        SynologyConfig()
+
     def test_get_nas_names(self, tmp_path):
         """Test getting NAS names from secrets.json."""
         secrets_data = {
@@ -1324,3 +1389,64 @@ class TestVerifySslFor:
                 # value, not the env default (False)
                 assert cfg.nas_configs["plain-nas"]["verify_ssl"] is True
                 assert cfg.verify_ssl_for("http://192.168.1.9:5000") is True
+
+
+class TestDisabledToolDomains:
+    """MCP_DISABLED_TOOL_DOMAINS wiring: env -> config, in one place."""
+
+    def test_env_is_parsed_into_a_tuple(self):
+        from config import SynologyConfig
+
+        reload_config()
+        with clear_env(MCP_DISABLED_TOOL_DOMAINS=" container , NFS ,, "):
+            cfg = SynologyConfig()
+        assert cfg.disabled_tool_domains == ("container", "nfs")
+
+    def test_absent_means_nothing_is_disabled(self):
+        # The two `exists` patches are what isolate this from a developer's
+        # .env: SynologyConfig treats a project without a .env as having none,
+        # so setting the variable env.example documents cannot leak in. A
+        # patch on dotenv.load_dotenv does nothing here -- the loader is keyed
+        # on the file being present. Same convention as
+        # test_validate_config_no_credentials below.
+        import config as config_module
+
+        reload_config()
+        with clear_env():
+            with patch.object(config_module.os.path, "exists", return_value=False):
+                with patch.object(Path, "exists", return_value=False):
+                    cfg = config_module.SynologyConfig()
+        assert cfg.disabled_tool_domains == ()
+
+
+class TestRuntimePaths:
+    """Relative runtime paths anchor at the checkout, not the process cwd."""
+
+    def _config(self, monkeypatch, tmp_path, **env):
+        reload_config()
+        monkeypatch.chdir(tmp_path)
+        with clear_env(**env):
+            with patch("dotenv.load_dotenv"):
+                import config as config_module
+
+                with patch.object(
+                    config_module, "SETTINGS_FILE", Path("/nonexistent/secrets.json")
+                ):
+                    return config_module, config_module.SynologyConfig()
+
+    def test_relative_defaults_resolve_against_the_checkout(self, monkeypatch, tmp_path):
+        config_module, config = self._config(monkeypatch, tmp_path)
+        root = config_module.PROJECT_ROOT
+        assert (root / "src" / "config.py").is_file()
+        assert config.audit_log_path == str(root / "logs" / "audit.jsonl")
+        assert config.confirm_secret_file == str(root / "logs" / ".confirm-secret")
+        assert str(tmp_path) not in config.audit_log_path
+
+    def test_absolute_paths_are_kept(self, monkeypatch, tmp_path):
+        audit = str(tmp_path / "a" / "audit.jsonl")
+        secret = str(tmp_path / "s")
+        _, config = self._config(
+            monkeypatch, tmp_path, MCP_AUDIT_LOG=audit, MCP_CONFIRM_SECRET_FILE=secret
+        )
+        assert config.audit_log_path == audit
+        assert config.confirm_secret_file == secret

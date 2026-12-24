@@ -1,0 +1,207 @@
+name: Docker image CI
+
+# Builds the Dockerfile on a PR and asserts the properties the image promises,
+# so a change that reintroduces a compiler or development headers into the
+# runtime image, or breaks the app it ships, fails here rather than on the
+# first release tag or in a downstream vulnerability scan. Nothing is pushed.
+#
+# The paths cover the Dockerfile and everything it copies, so a change to any
+# of them is built and smoke-tested. What it does NOT cover on its own is a
+# re-tagged base image. The Dockerfile pins its base and Dependabot raises a PR
+# when a new release of it appears; the Dockerfile header explains the mechanism
+# and its limits.
+#
+# Without this, the Dockerfile was never built outside a release: the publish
+# workflow only runs on tags and workflow_dispatch, so a PR could change the
+# image and nothing would notice until it shipped.
+on:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "pyproject.toml"
+      - "src/**"
+      - "main.py"
+      - ".github/workflows/docker-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "pyproject.toml"
+      - "src/**"
+      - "main.py"
+      - ".github/workflows/docker-ci.yml"
+  # Same reason as ci.yml: a re-run after a flake or a base-image change,
+  # short of pushing an empty commit.
+  workflow_dispatch:
+
+# This workflow only reads the repo and never pushes an image.
+permissions:
+  contents: read
+
+# A new push supersedes the run in flight for the same ref.
+concurrency:
+  group: docker-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build and smoke test
+    runs-on: ubuntu-latest
+    # arm64 is built under QEMU emulation and dominates the runtime. This only
+    # stops a hang.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      # Both published platforms must install. amd64 is built and loaded
+      # natively so the assertions below can run against it; arm64 is built
+      # under QEMU to prove the install succeeds there too, since Synology
+      # sells ARM-based NAS models and running the container next to the NAS
+      # is a common deployment.
+      - name: Build (linux/amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: synology-mcp:ci-amd64
+          cache-from: type=gha,scope=docker-ci-amd64
+          cache-to: type=gha,mode=max,scope=docker-ci-amd64
+
+      - name: Build (linux/arm64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/arm64
+          tags: synology-mcp:ci-arm64
+          # A scope per platform. GHA's cache backend keys everything under
+          # one default scope, so two builds in a job overwrite each other's
+          # index and both end up importing the wrong one -- cold every run.
+          # The shared default is also what docker-publish.yml reads, so
+          # leaving it shared here evicted the release build's cache too.
+          cache-from: type=gha,scope=docker-ci-arm64
+          cache-to: type=gha,mode=max,scope=docker-ci-arm64
+
+      # The properties the Dockerfile change establishes: no compiler and no
+      # Debian build package in the runtime image, and the non-root user the
+      # image promises. Python's own C headers from the base image are present
+      # and are not what this checks. Only the amd64 tag is run here; arm64 is
+      # built above to prove the install succeeds there.
+      - name: Assert the image properties hold
+        run: |
+          docker run --rm synology-mcp:ci-amd64 sh -ec '
+            for cc in gcc g++ clang cc c++ make ld; do
+              if command -v "$cc"; then echo "$cc is present in the runtime image" >&2; exit 1; fi
+            done
+            # Exact package names: gcc-14-base and libgcc-s1 are runtime
+            # libraries the base image ships and are not build packages.
+            # [+] rather than \+ keeps the pattern inside double quotes,
+            # because this whole block is itself single-quoted. dpkg-query is
+            # required, not assumed: without it the pipeline matches nothing
+            # and the guard would pass on an image it had not checked.
+            # The list is captured first so the query status is checked on its
+            # own. Piping straight into grep takes the pipeline status from
+            # grep, so a query that exists but fails (permission denied,
+            # corrupt db) yields an empty list that matches nothing and the
+            # guard passes on an image it never checked.
+            #
+            # The explicit -f is not optional: bare `dpkg-query -W` prints
+            # ${binary:Package}, which qualifies every Multi-Arch: same package
+            # as e.g. libc6-dev:amd64, and the anchored alternation below would
+            # never match it. linux-libc-dev is Arch: all and prints
+            # unqualified, so an image with both would still fail and hide the
+            # hole -- verified against a libc6-dev-only control image.
+            #
+            # No apostrophes anywhere in this block: one closes the sh -ec
+            # single quotes and leaks the rest of the script to the outer
+            # shell. That has broken this workflow twice.
+            pkgs="$(dpkg-query -W -f="\${Package}\n")" \
+              || { echo "dpkg-query failed; this guard cannot check build packages" >&2; exit 1; }
+            pat="^(build-essential|libc6-dev|linux-libc-dev|gcc|g[+][+]|gcc-[0-9]+|g[+][+]-[0-9]+|clang|clang-[0-9]+|libstdc[+][+]-[0-9]+-dev|python3-dev)\$"
+            if printf "%s\\n" "$pkgs" | grep -qE "$pat"; then
+              echo "a build package is installed in the runtime image:" >&2
+              printf "%s\\n" "$pkgs" | grep -E "$pat" >&2
+              exit 1
+            fi
+            test "$(id -u)" = 1000
+            echo "no build toolchain, running as uid $(id -u)"
+          '
+
+      # Scan the image this PR would publish. Fails on CRITICAL only: the
+      # pre-change image carried 240 HIGH (issue #156), so a HIGH gate would be
+      # red from the first run and teach everyone to ignore it. Measured on this
+      # image: 0 CRITICAL, 59 HIGH. The HIGH count goes to the job summary as an
+      # observation until the base catches up.
+      - name: Scan the image for CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: synology-mcp:ci-amd64
+          severity: CRITICAL
+          format: table
+          exit-code: "1"
+          # A CRITICAL with no upstream fix still blocks: "nobody has patched
+          # it yet" is not a reason to ship it.
+          ignore-unfixed: false
+
+      - name: Record the HIGH count
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: synology-mcp:ci-amd64
+          severity: HIGH
+          format: json
+          output: trivy-high.json
+          exit-code: "0"
+
+      - name: Summarise HIGH findings
+        if: always()
+        run: |
+          if [ -f trivy-high.json ]; then
+            total="$(jq '[.Results[]?.Vulnerabilities // [] | length] | add // 0' trivy-high.json)"
+            {
+              echo '### Image vulnerabilities'
+              echo
+              echo "- CRITICAL: gated — see the scan step"
+              echo "- HIGH: ${total} (reported, not gated)"
+              echo
+              echo 'The HIGH gate stays off until the count is sustainable; see #156.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # The image's own CMD must work, so this runs it with no command
+      # override -- `python /app/main.py` here would let a wrong CMD pass.
+      # Requiring it to reach tool registration catches a SyntaxError, a
+      # renamed or missing import, an emptied __main__ guard and a broken CMD
+      # alike. The credentials failure after that marker is expected: there is
+      # none in CI. This stops at registration, so a break in the transport
+      # wiring after it is not covered here.
+      - name: Image CMD reaches tool registration
+        run: |
+          out="$(docker run --rm synology-mcp:ci-amd64 2>&1 || true)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qE '[1-9][0-9]* tools registered'
+          if printf '%s\n' "$out" | grep -q 'Traceback (most recent call last)'; then
+            echo 'the image CMD failed with a Python traceback' >&2
+            exit 1
+          fi
+          echo 'entrypoint ok'
+
+      # Smoke test: the app imports and a compiled dependency loads its C
+      # extension. If a dependency ever needed building in place, pip install
+      # would already have failed at the build step -- this is a runtime check
+      # that the extension is present and loadable, not a build check.
+      - name: Smoke test
+        run: |
+          docker run --rm synology-mcp:ci-amd64 python -c '
+          from Crypto.Cipher import AES
+          import mcp_server
+          assert AES.new(b"0" * 16, AES.MODE_ECB).encrypt(b"x" * 16), "AES encrypt failed"
+          print("smoke test ok")
+          '

@@ -3,7 +3,9 @@
 import json
 import re
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+from audit import is_secret_key
 
 _IMAGE_ID_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
 _DIGEST_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+._-]*:[0-9a-fA-F]{32,}$")
@@ -106,10 +108,28 @@ class SynologyContainer:
         api: str,
         version: int,
         method: str,
-        **params: Any,
+        *,
+        session_retry: bool = True,
+        params: Optional[Dict[str, Any]] = None,
+        **extra: Any,
     ) -> Dict[str, Any]:
-        """Make a request to a Container Manager API."""
-        return self._api.post(api, method, version, params or None)
+        """Make a request to a Container Manager API.
+
+        `session_retry` reaches the shared client; see
+        `SynologyAPIClient.request` for why an expensive call opts out of the
+        transparent reissue after a session error.
+
+        A call site that already holds its parameters in a dict passes them as
+        `params=`; loose keyword arguments are merged on top. The dict is kept
+        out of `**extra` deliberately: a `dict[str, str]` unpacked into `**`
+        could carry a `session_retry` key, and a type checker cannot prove it
+        does not, so the two would collide.
+        """
+        merged: Dict[str, Any] = dict(params or {})
+        merged.update(extra)
+        return self._api.post(
+            api, method, version, merged or None, session_retry=session_retry
+        )
 
     def _container_name_request(self, method: str, name: str) -> Dict[str, Any]:
         """Call a name-based container method."""
@@ -124,11 +144,27 @@ class SynologyContainer:
     def list_containers(
         self, offset: int = 0, limit: int = -1, container_type: str = "all"
     ) -> Dict[str, Any]:
-        """List Container Manager containers."""
+        """List Container Manager containers.
+
+        An unbounded list (`limit=-1`) makes DSM regenerate Container Manager
+        profiles for every container it knows about, including ones created
+        outside Container Manager (see the README note). That cost is why such
+        a request is never reissued after a session error: the caller would do
+        the work twice. The session itself is still recovered, so the caller
+        gets the 106/107/119 back with a live session and can decide whether to
+        ask again.
+
+        The rule covers the container and image inventories, which scale with
+        the installation. `list_projects` and `list_networks` are small and
+        double as lookup helpers for write paths (`_project_id`, `get_network`),
+        where losing the retry would be a regression; `list_registries` is small
+        on its own. All three keep the retry.
+        """
         return self._make_request(
             self.container_api,
             self.container_version,
             "list",
+            session_retry=limit != -1,
             offset=str(offset),
             limit=str(limit),
             type=container_type,
@@ -169,8 +205,17 @@ class SynologyContainer:
         return {"success": True, "data": {"mode": "api", "images": {"count": len(image_items), "size_bytes": image_bytes}, "containers": {"count": len(container_items), "size_bytes": container_bytes}, "volumes": {"supported": False}, "build_cache": {"supported": False}}}
 
     def get_container(self, name: str) -> Dict[str, Any]:
-        """Get one Container Manager container by name."""
-        return self._container_name_request("get", name)
+        """Get one container without exposing environment variable values.
+
+        The DSM response carries `details.Config.Env` (NAME=value strings) and
+        `profile.env_variables` ({key, value} objects); both would otherwise put
+        database passwords and API tokens into the model's context. Names are
+        kept (useful for "is TZ set?") and values are dropped.
+        """
+        result = self._container_name_request("get", name)
+        if not result.get("success"):
+            return result
+        return self._sanitize_details(result)
 
     def start_container(self, name: str) -> Dict[str, Any]:
         """Start a Container Manager container by name."""
@@ -244,7 +289,7 @@ class SynologyContainer:
                 self.project_version,
                 params,
             )
-        return self._make_request(self.project_api, self.project_version, method, **params)
+        return self._make_request(self.project_api, self.project_version, method, params=params)
 
     def _ensure_project_folder(self, share_path: str) -> Dict[str, Any]:
         """Create the project folder DSM requires before project creation."""
@@ -267,38 +312,73 @@ class SynologyContainer:
             force_parent="true",
         )
 
-    def get_project(self, name: str) -> Dict[str, Any]:
-        """Get a project without exposing Compose, environment, or secret fields."""
-        result = self._project_id_request("get", name)
-        if not result.get("success"):
-            return result
-        return self._sanitize_project_details(result)
-
-    @classmethod
-    def _sanitize_project_details(cls, value: Any) -> Any:
-        """Recursively omit fields that can contain credentials or Compose source."""
-        sensitive_keys = {
+    _SENSITIVE_KEYS = frozenset(
+        {
             "compose",
             "content",
             "credential",
             "credentials",
-            "env",
-            "environment",
             "passwd",
             "password",
             "secret",
             "secrets",
             "token",
         }
+    )
+    # Environment carriers in the Container Manager response. Their values are
+    # dropped and their variable names kept, in one canonical `env_keys` list.
+    _ENV_KEYS = frozenset(
+        {"env", "envs", "environment", "env_variables", "environment_variables"}
+    )
+
+    def get_project(self, name: str) -> Dict[str, Any]:
+        """Get a project without exposing Compose, environment, or secret fields."""
+        result = self._project_id_request("get", name)
+        if not result.get("success"):
+            return result
+        return self._sanitize_details(result)
+
+    @classmethod
+    def _sanitize_details(cls, value: Any) -> Any:
+        """Recursively omit credentials and Compose source; keep env var names."""
         if isinstance(value, dict):
-            return {
-                key: cls._sanitize_project_details(item)
-                for key, item in value.items()
-                if str(key).lower() not in sensitive_keys
-            }
+            clean: Dict[Any, Any] = {}
+            env_names: List[str] = []
+            for key, item in value.items():
+                lower = str(key).lower()
+                if lower in cls._SENSITIVE_KEYS or is_secret_key(lower):
+                    continue
+                if lower in cls._ENV_KEYS:
+                    # A response can carry several carriers (env and
+                    # environment, say); merge them instead of letting the
+                    # last one overwrite the names of the first.
+                    for name in cls._env_names(item):
+                        if name not in env_names:
+                            env_names.append(name)
+                    continue
+                clean[key] = cls._sanitize_details(item)
+            if env_names:
+                clean["env_keys"] = env_names
+            return clean
         if isinstance(value, list):
-            return [cls._sanitize_project_details(item) for item in value]
+            return [cls._sanitize_details(item) for item in value]
         return value
+
+    @staticmethod
+    def _env_names(value: Any) -> List[str]:
+        """Variable names from `NAME=value` strings, `{key, value}` objects, or a map."""
+        names: List[str] = []
+        if isinstance(value, dict):
+            names = [str(key) for key in value]
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, str):
+                    names.append(item.split("=", 1)[0])
+                elif isinstance(item, dict):
+                    name = item.get("key", item.get("name"))
+                    if name:
+                        names.append(str(name))
+        return names
 
     def start_project(self, name: str) -> Dict[str, Any]:
         """Start a Container Manager project by name."""
@@ -351,9 +431,11 @@ class SynologyContainer:
             ),
         }
 
-        result = self._make_request(self.project_api, self.project_version, "create", **params)
-        if not result.get("success") or not content:
+        result = self._make_request(self.project_api, self.project_version, "create", params=params)
+        if not result.get("success"):
             return result
+        if not content:
+            return self._sanitize_details(result)
 
         return self.update_project(name, content)
 
@@ -381,16 +463,29 @@ class SynologyContainer:
         if service_portal_protocol is not None:
             params["service_portal_protocol"] = json.dumps(service_portal_protocol)
 
-        return self._make_request(self.project_api, self.project_version, "update", **params)
+        result = self._make_request(self.project_api, self.project_version, "update", params=params)
+        if not result.get("success"):
+            return result
+        # DSM echoes full docker-inspect output (Config.Env included) for each container
+        return self._sanitize_details(result)
 
     def list_images(
         self, offset: int = 0, limit: int = -1, show_dsm: bool = False
     ) -> Dict[str, Any]:
-        """List Container Manager images."""
+        """List Container Manager images.
+
+        Same rule as `list_containers`: an unbounded list is a whole-inventory
+        call, so it is never reissued after a session error (the session is
+        still recovered). The profile regeneration documented in the README is
+        observed behaviour of the *container* list specifically; this one is
+        unbounded work of its own. `_image_by_name_tag`, and so `image_delete`,
+        goes through here with `limit=-1` and inherits the rule.
+        """
         return self._make_request(
             self.image_api,
             self.image_version,
             "list",
+            session_retry=limit != -1,
             offset=str(offset),
             limit=str(limit),
             show_dsm=json.dumps(show_dsm),
@@ -624,7 +719,7 @@ class SynologyContainer:
         if ip_range is not None:
             params["iprange"] = ip_range
 
-        return self._make_request(self.network_api, self.network_version, "create", **params)
+        return self._make_request(self.network_api, self.network_version, "create", params=params)
 
     def delete_network(self, name: str) -> Dict[str, Any]:
         """Delete a Container Manager network by name."""
@@ -657,7 +752,7 @@ class SynologyContainer:
             "offset": str(offset),
             "limit": str(limit),
         }
-        return self._make_request(self.container_log_api, self.container_version, "get", **params)
+        return self._make_request(self.container_log_api, self.container_version, "get", params=params)
 
     def get_container_resource(self, name: str) -> Dict[str, Any]:
         """Get real-time resource usage for a container."""
