@@ -96,8 +96,10 @@ class SynologyTaskScheduler:
         return self._api.get(api, method, version, extra)
 
     def _post(self, api: str, method: str, version: int, params: Dict[str, Any]) -> Dict[str, Any]:
+        # No redirects: a 307/308 would re-send the body, which can hold the
+        # password, SynoConfirmPWToken or a root script, to its target.
         extra = {k: json.dumps(v) for k, v in params.items()}
-        return self._api.post(api, method, version, extra)
+        return self._api.post(api, method, version, extra, allow_redirects=False)
 
     # ------------------------------------------------------------------
     # Reads
@@ -245,9 +247,7 @@ class SynologyTaskScheduler:
                 "password_unavailable",
                 "Writing a root-owned script task needs the account password re-confirmed, and none is configured.",
             )
-        # No redirects: a 307/308 would re-send the password to its target.
-        result = self._api.post("SYNO.Core.User.PasswordConfirm", "auth", 2,
-                                {"password": json.dumps(password)}, allow_redirects=False)
+        result = self._post("SYNO.Core.User.PasswordConfirm", "auth", 2, {"password": password})
         token = (_data(result) or {}).get("SynoConfirmPWToken") if result.get("success") else None
         if not token:
             return {"success": False, "step": "confirm password", "error": result.get("error") or {"code": "no_token"}}
@@ -555,16 +555,17 @@ class SynologyTaskScheduler:
                 "result": self._shape_run(_SCHEDULED_TYPE, pick),
                 "output_saving": saving,
             }
-            if saving is not False:
-                log = self._get("SYNO.Core.TaskScheduler", "get_history_log", 1, {"id": row["id"], "timestamp": pick.get("timestamp")})
-                if log.get("success"):
-                    d = _data(log) or {}
-                    out["result"]["script"] = d.get("script_in")
-                    out["result"]["output"] = d.get("script_out")
-                else:
-                    out["output_error"] = log.get("error")
+            # Asked for even when saving is off now: it may have been on for this run.
+            log = self._get("SYNO.Core.TaskScheduler", "get_history_log", 1, {"id": row["id"], "timestamp": pick.get("timestamp")})
+            if log.get("success"):
+                d = _data(log) or {}
+                out["result"]["script"] = d.get("script_in")
+                out["result"]["output"] = d.get("script_out")
             else:
-                out["message"] = "DSM keeps task output only while 'Save output results' is on (synology_task_output_set)."
+                out["result"]["output"] = None
+                out["output_error"] = log.get("error")
+            if saving is False:
+                out["message"] = "DSM keeps task output only while 'Save output results' is on (synology_task_output_set); runs made while it is off have none."
             return out
 
         return _refused("unsupported_task", f"{name!r} is a {row.get('type')} task; only script tasks have results here.")
