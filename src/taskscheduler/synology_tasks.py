@@ -288,8 +288,8 @@ class SynologyTaskScheduler:
     def set_script_task(
         self,
         name: str,
-        script: Optional[str],
-        trigger: Optional[str],
+        script: str,
+        trigger: str,
         owner: str = "root",
         enable: bool = True,
         schedule: Optional[Dict[str, Any]] = None,

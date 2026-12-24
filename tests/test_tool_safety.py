@@ -154,10 +154,10 @@ DESTRUCTIVE = {
     "synology_autoblock_allow_remove",
     "synology_https_redirect_set",
     "synology_dsm_update_install",
-    "synology_task_set",
-    "synology_task_run",
+    "synology_task_set",  # updates an existing task by name, replacing its script
+    "synology_task_run",  # runs an arbitrary script, as root for a root task
     "synology_task_delete",
-    "synology_task_output_set",
+    "synology_task_output_set",  # off stops later runs keeping any output
 }
 
 FENCE = re.compile(

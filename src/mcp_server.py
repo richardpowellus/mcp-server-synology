@@ -781,7 +781,7 @@ class SynologyMCPServer:
     def _credentials_for(base_url: str) -> Optional[dict]:
         """The configured NAS entry whose base_url is `base_url`, if any."""
         wanted = base_url.rstrip("/")
-        names: list[Optional[str]] = list(config.get_nas_names()) or [None]
+        names: list[Optional[str]] = [*config.get_nas_names()] or [None]
         for name in names:
             nas_cfg = config.get_synology_config(name)
             if (nas_cfg.get("base_url") or "").rstrip("/") == wanted:
@@ -2074,9 +2074,9 @@ class SynologyMCPServer:
         name = arguments.get("name")
         task_id = arguments.get("id")
         if not isinstance(name, str) or not name.strip():
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "name must be a non-empty string."}})
+            raise tool_failure("invalid_argument", "name must be a non-empty string.")
         if task_id is not None and (isinstance(task_id, bool) or not isinstance(task_id, int)):
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "id must be an integer."}})
+            raise tool_failure("invalid_argument", "id must be an integer.")
         return name, task_id
 
     async def _handle_task_set(self, arguments: dict) -> list[types.TextContent]:
@@ -2086,17 +2086,20 @@ class SynologyMCPServer:
         name, task_id = self._task_target(arguments)
         for key in ("enable", "notify_only_on_error"):
             if key in arguments and not isinstance(arguments[key], bool):
-                raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": f"{key} must be a boolean."}})
+                raise tool_failure("invalid_argument", f"{key} must be a boolean.")
         owner = arguments.get("owner", "root")
         if not isinstance(owner, str) or not owner.strip():
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "owner must be a DSM user name."}})
+            raise tool_failure("invalid_argument", "owner must be a DSM user name.")
+        script, trigger = arguments.get("script"), arguments.get("trigger")
+        if not isinstance(script, str) or not isinstance(trigger, str):
+            raise tool_failure("invalid_argument", "script and trigger must be strings.")
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
         return self._emit_or_raise(await asyncio.to_thread(
             tasks.set_script_task,
             name,
-            arguments.get("script"),
-            arguments.get("trigger"),
+            script,
+            trigger,
             owner=owner.strip(),
             enable=arguments.get("enable", True),
             schedule=arguments.get("schedule"),
@@ -2112,7 +2115,7 @@ class SynologyMCPServer:
         name, task_id = self._task_target(arguments)
         wait = arguments.get("wait_seconds", 0)
         if isinstance(wait, bool) or not isinstance(wait, int) or wait < 0:
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "wait_seconds must be a non-negative integer."}})
+            raise tool_failure("invalid_argument", "wait_seconds must be a non-negative integer.")
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
         return self._emit_or_raise(await asyncio.to_thread(tasks.run_task, name, task_id, wait))
@@ -2122,7 +2125,7 @@ class SynologyMCPServer:
         name, task_id = self._task_target(arguments)
         result_id = arguments.get("result_id")
         if result_id is not None and (isinstance(result_id, bool) or not isinstance(result_id, int)):
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "result_id must be an integer."}})
+            raise tool_failure("invalid_argument", "result_id must be an integer.")
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
         return self._emit_or_raise(await asyncio.to_thread(tasks.task_result, name, task_id, result_id))
@@ -2141,10 +2144,10 @@ class SynologyMCPServer:
         if not self._is_confirmed(arguments):
             raise self._refuse_unconfirmed("Changing Task Scheduler's output setting")
         if not isinstance(arguments.get("enable"), bool):
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "enable must be a boolean."}})
+            raise tool_failure("invalid_argument", "enable must be a boolean.")
         path = arguments.get("output_path")
         if path is not None and not isinstance(path, str):
-            raise ToolFailureError({"success": False, "error": {"code": "invalid_argument", "message": "output_path must be a string."}})
+            raise tool_failure("invalid_argument", "output_path must be a string.")
         base_url = await self._resolve_base_url(arguments)
         tasks = self._get_tasks(base_url)
         return self._emit_or_raise(await asyncio.to_thread(tasks.set_output_saving, arguments["enable"], path))

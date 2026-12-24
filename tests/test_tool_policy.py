@@ -26,7 +26,6 @@ class TestCoverage:
     def test_catalog_size_is_deliberate(self):
         # The catalog is the product surface; a spec dropped while editing a
         # module should fail here, not silently shrink tools/list.
-        # 108 upstream + 6 local Task Scheduler tools (tools/task_scheduler.py).
         assert len(SPECS) == 114
 
     def test_every_spec_carries_annotations(self):

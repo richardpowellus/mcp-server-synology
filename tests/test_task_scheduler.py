@@ -397,6 +397,14 @@ class TestServerGuards:
             asyncio.run(srv._dispatch_tool(tool, args))
         assert e.value.payload["error"]["code"] == "confirmation_required"
 
+    @pytest.mark.parametrize("bad", [{"script": None}, {"script": 5}, {"trigger": None}])
+    def test_script_and_trigger_must_be_strings(self, bad):
+        srv = self.server()
+        args = {"name": "x", "script": "id", "trigger": "bootup", "confirm": True, **bad}
+        with pytest.raises(ToolFailureError) as e:
+            asyncio.run(srv._handle_task_set(args))
+        assert e.value.payload["error"]["code"] == "invalid_argument"
+
     def test_undeclared_argument_is_refused(self):
         srv = self.server()
         with pytest.raises(ToolFailureError) as e:
