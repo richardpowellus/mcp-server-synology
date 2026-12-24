@@ -38,6 +38,8 @@ from typing import Any, Optional
 
 from filelock import FileLock, Timeout
 
+from api_keys import current_client
+
 logger = logging.getLogger(__name__)
 
 # Argument names whose *values* must never reach the trail. Matched as a full
@@ -83,6 +85,16 @@ _TARGET_KEYS = (
 # How long a successful writability probe is trusted, so a burst of destructive
 # calls does not open the file once per call.
 _PROBE_TTL_SECONDS = 30.0
+
+
+def _tighten_mode(fd: int) -> None:
+    """Force 0600 on an open audit file where the platform can.
+
+    ``os.fchmod`` does not exist on Windows before Python 3.13, and even there
+    it only toggles the read-only flag, so skipping it loses nothing.
+    """
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
 
 
 class AuditUnavailableError(RuntimeError):
@@ -189,6 +201,10 @@ class AuditLog:
             "outcome": outcome,
             "duration_ms": round(duration_ms, 1) if duration_ms is not None else None,
         }
+        client = current_client.get()
+        if client is not None:
+            entry["client"] = client.name
+            entry["client_id"] = client.id
         if error:
             entry["error"] = error[:MAX_VALUE_CHARS]
         for key, value in redact(extra or {}).items():
@@ -211,7 +227,7 @@ class AuditLog:
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(self.path, flags, 0o600)
         try:
-            os.fchmod(fd, 0o600)  # creation mode does not fix a looser pre-existing file
+            _tighten_mode(fd)  # creation mode does not fix a looser pre-existing file
             data = line.encode("utf-8")
             # A crash mid-write can leave a torn tail; a newline first keeps the
             # next record parseable instead of gluing two JSON lines together.
@@ -270,7 +286,7 @@ class AuditLog:
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(self.path, flags, 0o600)
             try:
-                os.fchmod(fd, 0o600)
+                _tighten_mode(fd)
             finally:
                 os.close(fd)
         except OSError as exc:

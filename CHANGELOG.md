@@ -3,6 +3,19 @@
 ## [Unreleased]
 
 ### Added
+- **API keys for the HTTP transport** — until now anything that could reach the HTTP port could
+  call every tool. `keys add NAME` creates one key per client, optionally limited to a tool
+  profile and to named NAS units; only a hash is stored, and a revoke applies at once. The audit
+  trail names the client. Existing deployments keep working without keys and get a startup
+  warning; `keys require on` (or `MCP_REQUIRE_API_KEY=true`) refuses requests without one. Stdio
+  is unaffected.
+- **Encrypted NAS accounts** — `nas add NAME` checks a login, including 2FA, and stores the
+  password and device token with AES-256-GCM. `settings.json` and `.env` keep working.
+- `MCP_DATA_DIR` for both, a named volume in the compose files.
+- **Writes in a named home folder** — `/homes/alice` in `MCP_FILESTATION_WRITE_PATHS` or a NAS
+  entry's `filestation_write_paths` allows writes below that folder, for a non-administrator account
+  that only has access to it (#178). `/homes` alone still opens nothing, and `delete` under `/homes`
+  stays refused.
 - **`upload_file`** — stream a file of any size from a directory on the server to the NAS.
   `create_file` takes its content from the model and stops at 8 MiB. The tool is listed only
   when `MCP_UPLOAD_DIR` is set, so other deployments see no change in `tools/list`. It has no
@@ -12,6 +25,20 @@
 ### Fixed
 - File Station request errors no longer contain the DSM session id.
 - A tool call cancelled by the client now leaves a `cancelled` audit record.
+- **Audit log no longer breaks every tool call on Windows with Python 3.11/3.12** — `os.fchmod`
+  only exists on Windows from Python 3.13, so the 0600 hardening of the audit file raised
+  `AttributeError` and failed each call. It is now applied only where `os.fchmod` exists; POSIX
+  behaviour is unchanged.
+- **`no_destructive` can no longer grant access** — `synology_create_user`,
+  `synology_add_user_to_group` and `synology_autoblock_allow_add` counted as additive, so with an
+  administrator account a client held to that profile could make itself an administrator.
+  `synology_target_map_lun` could open an existing LUN to the network, and
+  `synology_reverse_proxy_create` publish a service that only listened on the NAS. All five are now
+  destructive, like `synology_set_user_permissions`: withheld by the profile, and confirmed first
+  under `full`.
+- **File Station and Download Station recover from every expired session** — File Station logged in
+  again only on DSM error 119, not on 106 and 107, and Download Station never did, so its tools
+  failed until another tool renewed the session.
 
 ### Changed
 - **The usage skill is replaced by an Agent usage section in the README** — `skills/synology-nas/`

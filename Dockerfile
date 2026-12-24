@@ -9,7 +9,7 @@
 # PR; dependabot-core can treat an unchanged tag as up to date.
 # base-image-drift.yml checks the pin against the registry weekly and fails
 # when it has drifted; that workflow's header explains why it only reports.
-FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.13.18-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
 
 # Set working directory
 WORKDIR /app
@@ -62,7 +62,9 @@ COPY main.py .
 RUN mkdir -p logs
 
 # Create non-root user for security
-RUN useradd -m -u 1000 mcpuser && chown -R mcpuser:mcpuser /app
+# /app/data holds API keys and encrypted NAS accounts; a named volume mounted
+# there takes over this ownership and mode.
+RUN useradd -m -u 1000 mcpuser && mkdir -m 700 data && chown -R mcpuser:mcpuser /app
 USER mcpuser
 
 # Set environment variables for MCP
