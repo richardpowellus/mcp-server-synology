@@ -756,7 +756,10 @@ def test_with_several_nas_a_change_must_name_one(site, monkeypatch, auto_login):
         server._tool_registry[tool_name] = (tool, handler)
 
     def call(tool_name, **arguments):
-        asyncio.run(server._dispatch_tool(tool_name, {"path": "/a", **arguments}))
+        # create_directory refuses undeclared arguments (it takes folder_path and
+        # name, never path), so path goes only to the tool that declares it.
+        defaults = {"path": "/a"} if tool_name == "list_directory" else {}
+        asyncio.run(server._dispatch_tool(tool_name, {**defaults, **arguments}))
 
     site.ok("POST", "nas", HOME)
     call("create_directory", folder_path="/a", name="b")  # one NAS: nothing to choose
